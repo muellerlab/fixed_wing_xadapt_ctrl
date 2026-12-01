@@ -81,19 +81,100 @@ python simulateC.py --mode hover           # level hover, both hover controllers
 
 ## ⭐ Learning the Adaptive Controller ⭐
 
-The `learning` directory contains the core implementation of our adaptive controller training code (paper section II.B-D):
+Training runs on the compiled trirotor sim (`learning/env/init_trirotor_env.py`). Both phases run through `learning/train.py`, and all settings are in `learning/hyperparam.yaml`.
 
-- `ppo.py`: Unified RL (PPO) + IL curriculum learning implementation for Phase 1 training (despite its name, it's more than just PPO 😉)
-- `dagger.py`: DAGGER algorithm implementation for Phase 2 training
-- `train.py`: Unified training script for the two-phase process
-- `hyperparam.yaml`: Configuration file for training hyperparameters
+### Prerequisites
 
-To use this code, you'll need to:
-1. Set up your own simulation environment
-2. Integrate these training scripts with your infrastructure
-3. Adjust hyperparameters as needed for your specific setup
+1. Build the sim with `make sim` (see above). The training env imports `GeneralCode` from `trirotor_sim/build`.
+2. Install the training stack in the `xadap` env. `ppo.py` needs stable-baselines3 1.5.0, which needs gym 0.21.0. The gym 0.21.0 `setup.py` has an invalid requirement that current pip rejects, so install a patched copy first:
 
-**Note**: This code is provided as a reference implementation. The scripts are not directly runnable and need integration with your own training infrastructure.
+```bash
+wget https://files.pythonhosted.org/packages/source/g/gym/gym-0.21.0.tar.gz
+tar xzf gym-0.21.0.tar.gz
+sed -i 's/opencv-python>=3\./opencv-python>=3/' gym-0.21.0/setup.py
+pip install ./gym-0.21.0
+pip install stable-baselines3==1.5.0 torch==2.4.1 tensorboard==2.20.0 wandb==0.31.0 ruamel.yaml==0.17.40
+```
+
+3. Runs log to Weights & Biases. Run `wandb login` once, or set `WANDB_MODE=offline` (logs locally) or `WANDB_MODE=disabled` (no logging).
+
+Run all commands below from the repo root (`fixed_wing_xadapt_ctrl/`). 
+
+### Phase 1: train the teacher (PPO + behaviour cloning)
+
+```bash
+python -m learning.train --phase 1                          # budget from ppo.total_timesteps
+python -m learning.train --phase 1 --seed 3 --total-timesteps 2000000
+```
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--seed` | random (printed and logged) | seed for numpy, torch and the training env |
+| `--total-timesteps` | `ppo.total_timesteps` | env steps to train for |
+
+Output goes to `learning/saved/PPO_<n>/`, where `<n>` increments with each run:
+
+```
+PPO_<n>/
+├── Policy/iter_XXXXX.pth   # policy checkpoints; iter_00888 = best mean reward 
+├── RMS/iter_XXXXX.npz      # observation normalisation that goes with each checkpoint
+├── config.yaml             # copy of hyperparam.yaml used for the run
+└── events.out.tfevents.*   # tensorboard logs
+```
+
+W&B group: `phase1`.
+
+### Phase 2: train the student (DAgger)
+
+Choose a Phase 1 run and checkpoint to use as the frozen teacher:
+
+```bash
+python -m learning.train --phase 2 --trial <n> --iter <i>   # teacher = saved/PPO_<n>/Policy/iter_<i>.pth
+python -m learning.train --phase 2 --trial 9 --iter 888     # e.g. best checkpoint of PPO_9
+```
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--trial` | `1` | Phase 1 run number (`PPO_<trial>`) |
+| `--iter` | `100` | teacher checkpoint (`iter_<iter>.pth`, `888` = best) |
+| `--seed` | random | as in Phase 1 |
+| `--total-timesteps` | `dagger.total_timesteps` | env steps to train for |
+
+The run loads the teacher together with its `RMS/iter_<i>.npz`, and both stay frozen. Before training, it prints a "teacher baseline" eval, which should roughly match that teacher's Phase 1 eval. If it does not, the checkpoint, the RMS file or the observation layout is wrong. The history encoder comes from `dagger.encoder` (currently only `type: mlp`).
+
+Output goes to `learning/saved/Student_<n>/`:
+
+```
+Student_<n>/
+├── Student/iter_XXXXX.pth  # history encoder weights; iter_00888 = best eval z-MSE
+├── Deploy/iter_XXXXX.pt    # TorchScript: normalised [x_t, a_{t-1} | history] -> action
+├── RMS/iter_XXXXX.npz      # Phase 1 normalisation (unchanged)
+└── config.yaml             # hyperparam.yaml used, plus a `teacher:` entry for the PPO checkpoint
+```
+
+W&B group: `phase2`.
+
+### Key settings (`learning/hyperparam.yaml`)
+
+| Section | What it controls |
+|---|---|
+| `simulation` | `num_envs`, episode length `max_t`, `sim_dt`, latencies |
+| `randomization` | per-episode ± ranges on mass, inertias, thrust/torque coefficients, motor time constant |
+| `wind`, `turbulence` | steady wind (and whether the teacher gets it as privileged info), Dryden gusts |
+| `observation_space` | `history_len` (Phase 2 history length), observation, action and latent sizes |
+| `policy` | Phase 1 network sizes (`env_net_arch`, `pi_arch`, `vf_arch`) |
+| `ppo` | Phase 1 `total_timesteps`, `BC_decay_timesteps` |
+| `dagger` | Phase 2 encoder (`encoder.type`, `encoder.hidden`), budget, optimiser, eval/save intervals |
+| `rewards` | reward coefficients |
+
+Each run saves the exact config it used in `saved/<run>/config.yaml`.
+
+### Checking a trained policy
+
+```bash
+python simulateC.py --policy learning/saved/PPO_<n>/Policy/iter_<i>.pth                    # policy + stock variants
+python simulateC.py --policy learning/saved/PPO_<n>/Policy/iter_<i>.pth --policy-stacks all --variants none
+```
 
 ## Docker Setup
 
