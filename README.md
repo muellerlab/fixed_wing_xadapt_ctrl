@@ -140,7 +140,7 @@ python -m learning.train --phase 2 --trial 9 --iter 888     # e.g. best checkpoi
 | `--seed` | random | as in Phase 1 |
 | `--total-timesteps` | `dagger.total_timesteps` | env steps to train for |
 
-The run loads the teacher together with its `RMS/iter_<i>.npz`, and both stay frozen. Before training, it prints a "teacher baseline" eval, which should roughly match that teacher's Phase 1 eval. If it does not, the checkpoint, the RMS file or the observation layout is wrong. The history encoder comes from `dagger.encoder` (currently only `type: mlp`).
+The run loads the teacher together with its `RMS/iter_<i>.npz`, and both stay frozen. Before training, it prints a "teacher baseline" eval, which should roughly match that teacher's Phase 1 eval. If it does not, the checkpoint, the RMS file or the observation layout is wrong. The history encoder comes from `dagger.encoder`. Set `type: mlp` for a plain MLP over the flattened history, or `type: cnn` for a per-step projection followed by Conv1d layers along time.
 
 Output goes to `learning/saved/Student_<n>/`:
 
@@ -164,7 +164,7 @@ W&B group: `phase2`.
 | `observation_space` | `history_len` (Phase 2 history length), observation, action and latent sizes |
 | `policy` | Phase 1 network sizes (`env_net_arch`, `pi_arch`, `vf_arch`) |
 | `ppo` | Phase 1 `total_timesteps`, `BC_decay_timesteps` |
-| `dagger` | Phase 2 encoder (`encoder.type`, `encoder.hidden`), budget, optimiser, eval/save intervals |
+| `dagger` | Phase 2 encoder (`encoder.type`: `mlp` uses `hidden`, `cnn` uses `proj`, `channels`, `kernels`, `strides`), budget, optimiser, eval/save intervals |
 | `rewards` | reward coefficients |
 
 Each run saves the exact config it used in `saved/<run>/config.yaml`.

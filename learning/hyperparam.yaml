@@ -44,13 +44,17 @@ policy: # Phase 1 network
   log_std_init: -0.5
 
 ppo: # Phase 1
-  total_timesteps: 1.0e+6
-  BC_decay_timesteps: 5.0e+5
+  total_timesteps: 1.0e+7
+  BC_decay_timesteps: 5.0e+6
 
 dagger: # Phase 2 
   encoder: 
-    type: mlp # mlp now; hopefully cnn or rnn
-    hidden: [256, 128]
+    type: cnn # mlp | cnn
+    hidden: [256, 128] # mlp only
+    proj: 32 # cnn: per-step projection width (shared over time)
+    channels: [32, 32, 32] # cnn: one entry per Conv1d layer
+    kernels: [8, 5, 5]
+    strides: [4, 1, 1] # with history_len 100: time axis 100 -> 24 -> 20 -> 16
   total_timesteps: 4.0e+5
   n_steps: 2500 # one full max_t = 5 s episode per env per iteration, as Phase 1
   n_epochs: 5

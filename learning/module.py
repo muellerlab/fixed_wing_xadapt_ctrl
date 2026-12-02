@@ -1,70 +1,39 @@
 import torch.nn as nn
 
 
-class StateHistoryEncoder(nn.Module):
-    def __init__(self, activation_fn, input_size, tsteps, output_size):
-        super(StateHistoryEncoder, self).__init__()
-        self.activation_fn = activation_fn
-        self.tsteps = tsteps
+class CNNHistoryEncoder(nn.Module):
+    """Phase 2 encoder: history of [x_k, a_{k-1}], k = t-history_len ... t-1 (oldest first, flattened)
+    -> ẑ, an estimate of the Phase 1 latent z = env_net(e). Tanh output, like z.
 
-        if tsteps == 100:
-            self.encoder = nn.Sequential(
-            nn.Linear(input_size, 32), self.activation_fn()
-            )
-            self.conv_layers = nn.Sequential(
-                    nn.Conv1d(in_channels = 32, out_channels = 32, kernel_size = 8, stride = 4), nn.LeakyReLU(),
-                    nn.Conv1d(in_channels = 32, out_channels = 32, kernel_size = 5, stride = 1), nn.LeakyReLU(),
-                    nn.Conv1d(in_channels = 32, out_channels = 32, kernel_size = 5, stride = 1), nn.LeakyReLU(), nn.Flatten())
-            self.linear_output = nn.Sequential(
-            nn.Linear(32 * 16, output_size), self.activation_fn()
-            )
-        elif tsteps == 400:
-            self.encoder = nn.Sequential(
-            nn.Linear(input_size, 32), self.activation_fn()
-            )
-            self.conv_layers = nn.Sequential(
-                    nn.Conv1d(in_channels = 32, out_channels = 32, kernel_size = 8, stride = 4), nn.LeakyReLU(),
-                    nn.Conv1d(in_channels = 32, out_channels = 32, kernel_size = 5, stride = 1), nn.LeakyReLU(),
-                    nn.Conv1d(in_channels = 32, out_channels = 32, kernel_size = 5, stride = 1), nn.LeakyReLU(),
-                    nn.Flatten())
-            self.linear_output = nn.Sequential(
-            nn.Linear(32 * 91, output_size), self.activation_fn(),
-            )
-        elif tsteps == 10:
-            self.encoder = nn.Sequential(
-            nn.Linear(input_size, 32), self.activation_fn()
-            )
-            self.conv_layers = nn.Sequential(
-                nn.Conv1d(in_channels = 32, out_channels = 32, kernel_size = 4, stride = 2), nn.LeakyReLU(), 
-                nn.Conv1d(in_channels = 32, out_channels = 32, kernel_size = 2, stride = 1), nn.LeakyReLU(), 
-                nn.Flatten())
-            self.linear_output = nn.Sequential(
-            nn.Linear(32 * 3, output_size), self.activation_fn()
-            )
-        elif tsteps == 20:
-            self.encoder = nn.Sequential(
-            nn.Linear(input_size, 32), self.activation_fn()
-            )
-            self.conv_layers = nn.Sequential(
-                nn.Conv1d(in_channels = 32, out_channels = 32, kernel_size = 6, stride = 2), nn.LeakyReLU(), 
-                nn.Conv1d(in_channels = 32, out_channels = 32, kernel_size = 4, stride = 2), nn.LeakyReLU(), 
-                nn.Flatten())
-            self.linear_output = nn.Sequential(
-                nn.Linear(32 * 3, output_size), self.activation_fn()
-            )
-        else:
-            raise NotImplementedError()
+    Each step is projected to `proj` features (weights shared over time), then Conv1d layers run along
+    the time axis, then a linear layer maps the flattened result to the latent. Same layout as the
+    upstream xadapt StateHistoryEncoder, with the layer sizes taken from hyperparam.yaml."""
 
+    def __init__(self, step_size, history_len, latent_size, proj=32, channels=(32, 32, 32),
+                 kernels=(8, 5, 5), strides=(4, 1, 1)):
+        super(CNNHistoryEncoder, self).__init__()
+        if not len(channels) == len(kernels) == len(strides):
+            raise ValueError("dagger.encoder channels, kernels and strides need one entry per conv layer, got "
+                             "{}, {} and {}".format(list(channels), list(kernels), list(strides)))
+        self.history_len, self.step_size = history_len, step_size
 
-    def forward(self, obs):
-        bs = obs.shape[0]
-        T = self.tsteps
-        projection = self.encoder(obs.reshape([bs * T, -1]))
-        # (bs, T, channels) -> (bs, channels, T) for Conv1d. A plain reshape to (bs, -1, T) would mix
-        # time steps and channels instead of transposing them.
-        output = self.conv_layers(projection.reshape([bs, T, -1]).permute(0, 2, 1))
-        output = self.linear_output(output)
-        return output
+        self.projection = nn.Sequential(nn.Linear(step_size, proj), nn.Tanh())
+        layers, size, length = [], proj, history_len
+        for width, kernel, stride in zip(channels, kernels, strides):
+            layers += [nn.Conv1d(size, width, kernel_size=kernel, stride=stride), nn.LeakyReLU()]
+            size, length = width, (length - kernel) // stride + 1
+            if length < 1:
+                raise ValueError("history_len {} is too short for conv kernels {} and strides {}: the time axis "
+                                 "shrinks to nothing".format(history_len, list(kernels), list(strides)))
+        layers.append(nn.Flatten())
+        self.conv = nn.Sequential(*layers)
+        self.output = nn.Sequential(nn.Linear(size * length, latent_size), nn.Tanh())
+
+    def forward(self, history):
+        # (bs, T * step) -> (bs, T, step) -> (bs, T, proj) -> (bs, proj, T) for Conv1d. reshape(-1, ...)
+        # rather than the batch size, so a traced DeployPolicy works for any batch size.
+        steps = self.projection(history.reshape(-1, self.history_len, self.step_size))
+        return self.output(self.conv(steps.permute(0, 2, 1)))
 
 
 class MLPHistoryEncoder(nn.Module):
@@ -85,11 +54,14 @@ class MLPHistoryEncoder(nn.Module):
 
 
 def make_history_encoder(cfg):
-    """History encoder from hyperparam.yaml (dagger.encoder). Only the MLP exists for now; CNN (e.g. the
-    StateHistoryEncoder above) and RNN versions plug in here."""
+    """History encoder from hyperparam.yaml (dagger.encoder): type mlp or cnn. An RNN version plugs in here."""
     space, enc = cfg["observation_space"], cfg["dagger"]["encoder"]
     step_size = int(space["state_obs_size"]) + int(space["act_size"])
+    history_len, latent_size = int(space["history_len"]), int(space["latent_size"])
     if enc["type"] == "mlp":
-        return MLPHistoryEncoder(step_size, int(space["history_len"]), int(space["latent_size"]),
-                                 [int(w) for w in enc["hidden"]])
+        return MLPHistoryEncoder(step_size, history_len, latent_size, [int(w) for w in enc["hidden"]])
+    if enc["type"] == "cnn":
+        return CNNHistoryEncoder(step_size, history_len, latent_size, int(enc["proj"]),
+                                 [int(c) for c in enc["channels"]], [int(k) for k in enc["kernels"]],
+                                 [int(s) for s in enc["strides"]])
     raise NotImplementedError("history encoder type '{}' is not implemented yet".format(enc["type"]))
