@@ -157,6 +157,7 @@ W&B group: `phase2`.
 | `simulation` | `num_envs`, episode length `max_t`, `sim_dt`, latencies |
 | `randomization` | per-episode ± ranges on mass, inertias, thrust/torque coefficients, motor time constant |
 | `wind`, `turbulence` | steady wind (and whether the teacher gets it as privileged info), Dryden gusts |
+| `velocity_change` | one switch per episode, at a uniform time in `switch_t`, from the 15 m/s trim line to a new line at `[15, vy, vz]` m/s, with `vy`, `vz` uniform within ± `lateral_max`, `vertical_max` (episodes start at 100 m) |
 | `observation_space` | `history_len` (Phase 2 history length), observation, action and latent sizes |
 | `policy` | Phase 1 network sizes (`env_net_arch`, `pi_arch`, `vf_arch`) |
 | `ppo` | Phase 1 `total_timesteps`, `BC_decay_timesteps` |

@@ -30,6 +30,12 @@ turbulence: # Dryden gusts (linear only), own random sequence per vehicle and ep
   intensities: [light] # light | moderate | severe
   burn_in_t: 20.0 # [s] gust filters run before each episode so the gusts start at steady state
 
+velocity_change: # one switch per episode from the 15 m/s trim line to a new line at [15, vy, vz] m/s (ground)
+  enabled: true
+  switch_t: [1.0, 2.0] # [s] after release, uniform: leaves >= 3 s of the max_t episode on the new line
+  lateral_max: 5.0 # [m/s] vy uniform in [-lateral_max, lateral_max] (~18 deg heading change at the bound)
+  vertical_max: 3.0 # [m/s] vz uniform in [-vertical_max, vertical_max] (~11 deg climb / descent at the bound)
+
 observation_space:
   history_len: 100
   state_obs_size: 10

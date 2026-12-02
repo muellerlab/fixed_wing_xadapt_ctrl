@@ -46,6 +46,7 @@ try:
     import GeneralCode
 except ImportError as e:
     sys.exit("Could not import the compiled GeneralCode module ({}). Run `make sim` first.".format(e))
+from learning.env.reference import StraightReference
 
 #==============================================================================
 #CLI FLAGS
@@ -141,7 +142,7 @@ def make_vehicle():
 # Trim state and initial condition
 #==============================================================================
 airspeed = 15.0   # [m/s] (no wind: equal to ground speed)
-altitude = 20.0   # [m]
+altitude = 100.0  # [m] as the training env (learning/env/init_trirotor_env.py START_ALTITUDE)
 velTrim = np.array([airspeed, 0.0, 0.0])  # heading +x
 pos0 = np.array([0.0, 0.0, altitude])
 # level flight: required proper acceleration = gravity only
@@ -158,30 +159,23 @@ print("Initial yaw/pitch/roll {} deg (trim {} deg)".format(np.round(np.degrees(y
                                                           np.round(np.degrees(yprTrim), 2)))
 
 
-def reference_segment(t_rel):
-    """(start point, start time, velocity) of the straight reference segment active at t_rel (time since
-    release): the trim line from pos0, then, with --velocity-change T V, a new line from the planned switch
-    point pos0 + velTrim * T at velocity V (the same for every variant, so they stay comparable)."""
-    if args.velocity_change is None or t_rel < args.velocity_change[0]:
-        return pos0, 0.0, velTrim
-    tSwitch = args.velocity_change[0]
-    return pos0 + velTrim * tSwitch, tSwitch, np.array(args.velocity_change[1:])
+# the trim line from pos0, then, with --velocity-change T V, a new line from the planned switch point
+# pos0 + velTrim * T at velocity V (the same for every variant, so they stay comparable). Same class as the
+# training env's reference (learning/env/reference.py).
+reference = (StraightReference(pos0, velTrim) if args.velocity_change is None else
+             StraightReference(pos0, velTrim, args.velocity_change[0], args.velocity_change[1:]))
 
 
 def trim_position(t_rel):
     """Where the vehicle would be if it flew the reference exactly (t_rel = time since release)."""
-    start, tStart, vel = reference_segment(t_rel)
-    return start + vel * (t_rel - tStart)
+    return reference.position(t_rel)
 
 
 def hold_reference(pos, t_rel):
-    """Reference holding the trim condition: path following along the current straight segment, the
-    zero-curvature case of GeneralCode's LoiterTrajectory::GetReference. The reference is the point on the
-    line closest to the vehicle (so no along-track error, only cross-track and height error), moving at the
-    segment velocity."""
-    start, _, vel = reference_segment(t_rel)
-    trackDir = vel / np.linalg.norm(vel)
-    return start + np.dot(pos - start, trackDir) * trackDir, vel, np.zeros(3)
+    """Path following along the active straight segment: the closest point on the line, moving at the
+    segment velocity, with no feedforward acceleration."""
+    desPos, desVel = reference.closest(pos, t_rel)
+    return desPos, desVel, np.zeros(3)
 
 
 class TrainedPolicy:
@@ -504,7 +498,7 @@ trimLines = {(0, 3): np.linalg.norm(velTrim), (0, 4): yprTrim[2] * deg,
 refLines = {}
 if args.velocity_change is not None:
     tRef = next(iter(results.values()))["time"].flatten()
-    velRef = np.array([reference_segment(t)[2] for t in tRef])
+    velRef = np.array([reference.segment(t)[2] for t in tRef])
     refLines = {(0, 3): np.linalg.norm(velRef, axis=1),
                 (0, 6): yprTrim[0] * deg + np.degrees(np.arctan2(velRef[:, 1], velRef[:, 0]))}
 
@@ -580,7 +574,7 @@ elif args.policy and not args.variants:
     name = next(iter(results))
     times, x, Rm = animation_history(name)
     animate_forward_flight_history(times, x, Rm, ref_point=pos0, ref_dir=velTrim,
-                                   reference=lambda t: reference_segment(t)[0::2],
+                                   reference=lambda t: reference.segment(t)[0::2],
                                    speeds=np.linalg.norm(results[name]["vel"], axis=1))
 else:
     print("Animation skipped: it runs for a policy on its own (--policy ... --variants none).")

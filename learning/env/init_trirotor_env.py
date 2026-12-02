@@ -31,17 +31,18 @@ from stable_baselines3.common.vec_env import VecEnv
 REPO_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 sys.path.insert(0, os.path.join(REPO_DIR, "trirotor_sim", "build"))
 import GeneralCode as GC  # noqa: E402
+from learning.env.reference import StraightReference  # noqa: E402
 
 VEHICLE_ID = 130  # Strix Stratosurfer (QC_TYPE_STRATOSURFER)
 TRIM_SPEED = 15.0  # [m/s]
-START_ALTITUDE = 20.0  # [m]
+START_ALTITUDE = 100.0  # [m] high enough that a descending reference never nears the 2 m crash floor
 GRAVITY = 9.81
 COMMAND_FLAGS = GC.FLAG_DISABLE_ONBOARD_STATE_SAFETY_CHECKS
 
 PARAMETER_NAMES = ("mass", "inertia_xx", "inertia_yy", "inertia_zz", "propellerThrustFromSpeedSqr",
                    "propellerTorqueFromThrust", "motorTimeConst") #intrinsic parameters fed to the latent encoder***
 
-VEL_TRIM = np.array([TRIM_SPEED, 0.0, 0.0])  # ground velocity tracked, with or without wind
+VEL_TRIM = np.array([TRIM_SPEED, 0.0, 0.0])  # ground velocity tracked until the velocity change, with or without wind
 POS_START = np.array([0.0, 0.0, START_ALTITUDE])
 WIND = np.zeros(3)  # what the offboard guidance is told: it does not know the simulated wind
 TURBULENCE_INTENSITIES = {"light": GC.TurbulenceIntensity.LIGHT, "moderate": GC.TurbulenceIntensity.MODERATE,
@@ -144,6 +145,8 @@ class _Vehicle:
         self.wind_cfg = cfg.get("wind", {"enabled": False, "privileged": False})
         self.turb_cfg = cfg.get("turbulence", {"enabled": False})
         self.turb_burn_in_t = float(self.turb_cfg.get("burn_in_t", 20.0))
+        # older configs have no velocity_change section: one straight line
+        self.vel_change_cfg = cfg.get("velocity_change", {"enabled": False})
         self.nominal = nominal
         self.mixer = mixer
         self.att_ctrl = att_ctrl
@@ -225,8 +228,19 @@ class _Vehicle:
                                  tc.pitchIntegratorLimit, tc.loadFactorCompensationGain)
         return ctrl
 
+    def _sample_reference(self):
+        """The trim line from POS_START, then (velocity_change) one switch at a uniform time to
+        [TRIM_SPEED, vy, vz] with vy, vz uniform in +/- lateral_max, vertical_max."""
+        vc = self.vel_change_cfg
+        if not vc["enabled"]:
+            return StraightReference(POS_START, VEL_TRIM)
+        t_switch = self.rng.uniform(*[float(t) for t in vc["switch_t"]])
+        lateral, vertical = float(vc["lateral_max"]), float(vc["vertical_max"])
+        vel1 = np.array([TRIM_SPEED, self.rng.uniform(-lateral, lateral), self.rng.uniform(-vertical, vertical)])
+        return StraightReference(POS_START, VEL_TRIM, t_switch, vel1)
+
     def _trim_position(self, t_rel):
-        return POS_START + VEL_TRIM * t_rel
+        return self.reference.position(t_rel)
 
     def _set_state(self, pos, att):
         tri = self.tri
@@ -241,9 +255,11 @@ class _Vehicle:
 
     def reset(self, ypr_offset=None):
         """Start at the 15 m/s trim of the sampled vehicle, held while the actuators settle, then released
-        with a perturbed attitude (as src/simulateC.py)."""
+        with a perturbed attitude (as src/simulateC.py). With velocity_change, the reference switches once to a
+        new random line during the episode."""
         c, fractions = self._sample_constants()
         self.wind = self._sample_wind()  # steady, world frame
+        self.reference = self._sample_reference()
         self.wind_total = self.wind.copy()  # steady + gust, what the sim is given
         if self.wind_cfg.get("privileged", False):
             scale = float(self.wind_cfg.get("max_speed", 0.0)) or 1.0
@@ -273,7 +289,7 @@ class _Vehicle:
         self.ep_return = 0.0
         self.ep_length = 0
         self.ep_rate_sq_error = 0.0
-        self.ep_path_abs = np.zeros(2)  # ∫|e| dt of (cross-track y, altitude z) from the straight path
+        self.ep_path_abs = np.zeros(2)  # ∫|e| dt of (cross-track, vertical) from the active reference line
         self.ep_path_sq = np.zeros(2)
 
         self._set_state(self._trim_position(self.step_index * self.dt), self.att_trim)
@@ -333,10 +349,10 @@ class _Vehicle:
             self.tri.set_kf_position(self.pos)
             self.tri.set_kf_velocity(self.vel)
             self.tri.set_kf_attitude(self.att)
-            # closest point on the straight trim line: no along-track error, as LoiterTrajectory
-            des_pos = np.array([self.pos[0], POS_START[1], POS_START[2]])
+            # closest point on the active reference line: no along-track error, as LoiterTrajectory
+            des_pos, des_vel = self.reference.closest(self.pos, self.step_index * self.dt)
             att, thrust = self.guidance.run_tecs_attitude_setpoint(
-                self.pos, self.vel, self.att, des_pos, VEL_TRIM, ACC_ZERO, WIND, self.offboard_steps * self.dt)
+                self.pos, self.vel, self.att, des_pos, des_vel, ACC_ZERO, WIND, self.offboard_steps * self.dt)
             self.offboard_queue.append((self.step_index + self.offboard_delay, att, float(thrust)))
         while self.offboard_queue and self.offboard_queue[0][0] <= self.step_index:
             _, att, self.cmd_thrust = self.offboard_queue.popleft()
@@ -395,7 +411,7 @@ class _Vehicle:
         self.ep_return += reward
         self.ep_length += 1
         self.ep_rate_sq_error += float(np.sum(error ** 2))
-        path_error = np.array([self.pos[1] - POS_START[1], self.pos[2] - POS_START[2]])  # cross-track, altitude
+        path_error = np.array(self.reference.path_error(self.pos, self.step_index * self.dt))  # cross-track, vertical
         self.ep_path_abs += np.abs(path_error) * self.dt
         self.ep_path_sq += path_error ** 2
         info = {}
