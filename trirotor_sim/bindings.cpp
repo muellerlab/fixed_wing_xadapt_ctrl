@@ -25,6 +25,7 @@
 #include "Components/Offboard/TrirotorController.hpp"
 #include "Components/Offboard/TrirotorFixedWingController.hpp"
 #include "Components/Simulation/DrydenTurbulenceModel.hpp"
+#include "Components/Simulation/Strix_T.hpp"
 #include "Components/Simulation/Trirotor_T.hpp"
 
 namespace py = pybind11;
@@ -55,6 +56,7 @@ float NormalizedFromCmd(Consts::ServoCalibration const &s, float cmd) {
   float const toMin = s.minCmd - s.zeroCmd;
   return toMin != 0.0f ? -offset / toMin : 0.0f;
 }
+
 }  // namespace
 
 // float[2] struct members as read/write 2-element lists
@@ -231,6 +233,17 @@ PYBIND11_MODULE(GeneralCode, m) {
                                       NormalizedFromCmd(c.tailSurfaces[1], tail[1])});
            },
            py::arg("aileron_cmds"), py::arg("tail_cmds"))
+      // normalized deflection in [-1, 1] (PX4 style, as the mixer outputs) -> angle [rad]: the angle the servo
+      // calibration gives for that cmd, so manual (angle) commands deflect exactly like the PX4 mixer's cmds
+      .def("surface_angles_from_normalized",
+           [](Consts const &c, std::array<float, 2> const &aileron, std::array<float, 2> const &tail) {
+             return py::make_tuple(
+                 std::array<float, 2>{c.ailerons[0].AngleFromCmd(c.ailerons[0].CmdFromNormalized(aileron[0])),
+                                      c.ailerons[1].AngleFromCmd(c.ailerons[1].CmdFromNormalized(aileron[1]))},
+                 std::array<float, 2>{c.tailSurfaces[0].AngleFromCmd(c.tailSurfaces[0].CmdFromNormalized(tail[0])),
+                                      c.tailSurfaces[1].AngleFromCmd(c.tailSurfaces[1].CmdFromNormalized(tail[1]))});
+           },
+           py::arg("aileron"), py::arg("tail"))
       .def_readwrite("mass", &Consts::mass)
       .def_property("inertia_xx", ixx.first, ixx.second)
       .def_property("inertia_yy", iyy.first, iyy.second)
@@ -239,6 +252,7 @@ PYBIND11_MODULE(GeneralCode, m) {
       .def_readwrite("dy1", &Consts::dy1)
       .def_readwrite("dy2", &Consts::dy2)
       .def_readwrite("dz", &Consts::dz)
+      .def_readonly("singlePusherMotor", &Consts::singlePusherMotor)
       .def_readwrite("propellerDiameter", &Consts::propellerDiameter)
       .def_readwrite("propellerThrustFromSpeedSqr", &Consts::propellerThrustFromSpeedSqr)
       .def_readwrite("propellerTorqueFromThrust", &Consts::propellerTorqueFromThrust)
@@ -338,6 +352,19 @@ PYBIND11_MODULE(GeneralCode, m) {
           return msg;
         },
         py::arg("flags"), py::arg("motor_speeds"), py::arg("servos"));
+  // motor thrusts [N] (R, L; with singlePusherMotor [0] is the pusher) + control surface angles [rad]
+  // -> FS_TRIMOTOR_MANUAL_CONTROL: the onboard mixer turns thrust into prop speed (airspeed-corrected prop model)
+  // and the angles into servo cmds through the vehicle's calibration
+  m.def("make_trimotor_manual_command",
+        [](int flags, std::array<float, 2> const &motorThrusts, std::array<float, 2> const &aileronAngles,
+           std::array<float, 2> const &tailAngles) {
+          RawMessage msg;
+          RadioTypes::RadioMessageDecoded::CreateTrimotorManualCommand(uint8_t(flags), motorThrusts.data(),
+                                                                      aileronAngles.data(), tailAngles.data(),
+                                                                      msg.raw);
+          return msg;
+        },
+        py::arg("flags"), py::arg("motor_thrusts"), py::arg("aileron_angles"), py::arg("tail_angles"));
   // attitude setpoint + total thrust [N] -> onboard PX4 attitude/rate loops (FS_TRIMOTOR_ATTITUDE_CONTROL)
   m.def("make_attitude_command",
         [](int flags, float thrust, Eigen::Vector4d const &att) {
@@ -418,6 +445,56 @@ PYBIND11_MODULE(GeneralCode, m) {
         return Eigen::Vector2d(t.GetSimAileronAngle(0), t.GetSimAileronAngle(1));
       })
       .def("tail_angles", [](Simulation::Trirotor const &t) {  // actual (R, L) ruddervators [rad]
+        return Eigen::Vector2d(t.GetSimTailSurfaceAngle(0), t.GetSimTailSurfaceAngle(1));
+      });
+
+  // Strix Stratosurfer (vehicle 130), GeneralCode's Strix_T: one fixed pusher (motor 0, thrust along body x),
+  // conventional tail, flown by the trirotor logic with singlePusherMotor. Drive it like GeneralCode's sim does:
+  // make_trimotor_manual_command (pusher thrust [N] -> prop speed onboard) or make_attitude_command.
+  py::class_<Simulation::Strix>(m, "Strix")
+      .def(py::init([](ManualTimer *timer, double mass, Eigen::Vector3d const &inertiaDiag,
+                       Eigen::Vector3d const &motorPosition, double motorMinSpeed, double motorMaxSpeed,
+                       double propThrustFromSpeedSqr, double propTorqueFromSpeedSqr, double motorTimeConst,
+                       double motorInertia, Offboard::LinearAerodynamicModel const &aeroModel, unsigned vehicleId,
+                       double onboardLogicPeriod) {
+             Eigen::Matrix<double, 3, 3> inertia = inertiaDiag.asDiagonal();
+             return new Simulation::Strix(timer, mass, inertia, V(motorPosition), motorMinSpeed, motorMaxSpeed,
+                                          propThrustFromSpeedSqr, propTorqueFromSpeedSqr, motorTimeConst, motorInertia,
+                                          aeroModel, uint8_t(vehicleId), Consts::GetVehicleTypeFromID(vehicleId),
+                                          Onboard::DarpaConstants::Trirotor, onboardLogicPeriod);
+           }),
+           py::arg("timer"), py::arg("mass"), py::arg("inertia_diag"), py::arg("motor_position"),
+           py::arg("motor_min_speed"), py::arg("motor_max_speed"), py::arg("prop_thrust_from_speed_sqr"),
+           py::arg("prop_torque_from_speed_sqr"), py::arg("motor_time_const"), py::arg("motor_inertia"),
+           py::arg("aero_model"), py::arg("vehicle_id"), py::arg("onboard_logic_period"),
+           py::keep_alive<1, 2>())  // the vehicle keeps a pointer to the timer
+      .def("run", &Simulation::Strix::Run)
+      .def("position", [](Simulation::Strix const &t) { return E(t.GetPosition()); })
+      .def("velocity", [](Simulation::Strix const &t) { return E(t.GetVelocity()); })
+      .def("attitude", [](Simulation::Strix const &t) { return Q(t.GetAttitude()); })
+      .def("euler_ypr", [](Simulation::Strix const &t) { return E(t.GetAttitude().ToEulerYPR()); })
+      .def("angular_velocity", [](Simulation::Strix const &t) { return E(t.GetAngularVelocity()); })
+      .def("set_position", [](Simulation::Strix &t, Eigen::Vector3d const &v) { t.SetPosition(V(v)); })
+      .def("set_velocity",
+           [](Simulation::Strix &t, Eigen::Vector3d const &v) { t.SimulationObject6DOF::SetVelocity(V(v)); })
+      .def("set_attitude", [](Simulation::Strix &t, Eigen::Vector4d const &q) { t.SetAttitude(Q(q)); })
+      .def("set_angular_velocity", [](Simulation::Strix &t, Eigen::Vector3d const &v) {
+        t.SimulationObject6DOF::SetAngularVelocity(V(v));
+      })
+      .def("set_kf_position", [](Simulation::Strix &t, Eigen::Vector3d const &v) { t.SetKFPosition(V(v)); })
+      .def("set_kf_velocity", [](Simulation::Strix &t, Eigen::Vector3d const &v) { t.SetKFVelocity(V(v)); })
+      .def("set_kf_attitude", [](Simulation::Strix &t, Eigen::Vector4d const &q) { t.SetKFAttitude(Q(q)); })
+      .def("set_kf_angular_velocity",
+           [](Simulation::Strix &t, Eigen::Vector3d const &v) { t.SetKFAngularVelocity(V(v)); })
+      .def("set_command_radio_msg", &Simulation::Strix::SetCommandRadioMsg, py::arg("msg"))
+      .def("set_wind", [](Simulation::Strix &t, Eigen::Vector3d const &v) { t.SetWindVector(V(v)); })
+      .def("set_external_force", [](Simulation::Strix &t, Eigen::Vector3d const &v) { t.SetExternalForce(V(v)); })
+      // pusher force in the body frame [N] (plus any external force, zero unless set)
+      .def("motor_force", [](Simulation::Strix const &t) { return E(t.GetMotorForce()); })
+      .def("aileron_angles", [](Simulation::Strix const &t) {  // actual (R, L) [rad]
+        return Eigen::Vector2d(t.GetSimAileronAngle(0), t.GetSimAileronAngle(1));
+      })
+      .def("tail_angles", [](Simulation::Strix const &t) {  // actual (elevator, rudder) [rad]
         return Eigen::Vector2d(t.GetSimTailSurfaceAngle(0), t.GetSimTailSurfaceAngle(1));
       });
 
@@ -680,6 +757,7 @@ PYBIND11_MODULE(GeneralCode, m) {
                                  Vec3f(c.aeroRefPointToComOffset_x, c.aeroRefPointToComOffset_y,
                                        c.aeroRefPointToComOffset_z));
              mixer.SetAirspeedModel(c.propellerDiameter, c.propAirspeedModel);
+             mixer.SetSinglePusherMotor(c.singlePusherMotor);
              return mixer;
            }),
            py::arg("consts"))

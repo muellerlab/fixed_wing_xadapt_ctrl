@@ -1,15 +1,17 @@
-"""learning environment for the fixed-wing controller using trirotor_sim's
+"""learning environment for the fixed-wing controller using trirotor_sim's GeneralCode bindings
 
-The policy replaces the onboard rate controller and mixer. 
+Vehicle 130, the Strix Stratosurfer: one fixed pusher prop, two ailerons, conventional tail (elevator, rudder),
+flown by GeneralCode's trirotor logic with singlePusherMotor (GC.Strix, Strix_T). The policy replaces the
+onboard rate controller and mixer.
 
 example:
   offboard TECS guidance (100 Hz)                   -> desired attitude and thrust
   PX4 attitude controller                           -> commanded body rates
-  policy                                            -> trirotorSpeedsCmd
+  policy                                            -> trirotor manual cmd (pusher thrust, surface angles)
 
   where
-PX4 rate controller + mixer -> expert action in the same 6 outputs, used for behaviour cloning  
-
+PX4 rate controller + mixer -> expert action in the same 5 outputs, used for behaviour cloning
+Actions, in [-1, 1]: [pusher, aileron R, aileron L, elevator, rudder].
 """
 
 import atexit
@@ -30,13 +32,11 @@ REPO_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 sys.path.insert(0, os.path.join(REPO_DIR, "trirotor_sim", "build"))
 import GeneralCode as GC  # noqa: E402
 
-VEHICLE_ID = 118  # DARPA trirotor, zodh for now
+VEHICLE_ID = 130  # Strix Stratosurfer (QC_TYPE_STRATOSURFER)
 TRIM_SPEED = 15.0  # [m/s]
 START_ALTITUDE = 20.0  # [m]
 GRAVITY = 9.81
-FORWARD_TILT = math.pi / 2.0
-# raw servo commands; the same value also disables the onboard state safety checks
-COMMAND_FLAGS = GC.FLAG_SPEEDS_RAW_SERVO_CMDS | GC.FLAG_DISABLE_ONBOARD_STATE_SAFETY_CHECKS
+COMMAND_FLAGS = GC.FLAG_DISABLE_ONBOARD_STATE_SAFETY_CHECKS
 
 PARAMETER_NAMES = ("mass", "inertia_xx", "inertia_yy", "inertia_zz", "propellerThrustFromSpeedSqr",
                    "propellerTorqueFromThrust", "motorTimeConst") #intrinsic parameters fed to the latent encoder***
@@ -50,9 +50,7 @@ TURBULENCE_BURN_IN_DT = 0.01  # [s] step for running the gust filters to steady 
 WIND_SIZE = 3
 ACC_ZERO = np.zeros(3)
 PROPER_ACC_LEVEL = np.array([0.0, 0.0, GRAVITY])
-MOTOR_ANGLES = np.array([FORWARD_TILT, FORWARD_TILT, 0.0])
-MOTOR_SPEED_LIMIT = 1000.0  # [rad/s] largest speed trirotorSpeedsCmd can encode (RadioTypes MAX_VAL_CMD_SPEED)
-ACTION_SIZE = 6
+ACTION_SIZE = 5  # pusher, aileron R, aileron L, elevator, rudder
 
 
 # GeneralCode's WgsConversions printf()s from its constructor and destructor, once per vehicle built or freed.
@@ -101,15 +99,15 @@ def ypr_from_quat(q):
             math.atan2(2 * (w * x + y * z), 1 - 2 * (x * x + y * y)))
 
 
-def actuator_message(nominal, tilt_cmds, action):
-    """Policy action [motor R, motor L, aileron R, aileron L, tail R, tail L] in [-1, 1] -> trirotorSpeedsCmd.
-    Also used by simulateC.py to fly a trained policy."""
-    speeds = np.array([0.5 * (float(action[0]) + 1.0) * MOTOR_SPEED_LIMIT,
-                       0.5 * (float(action[1]) + 1.0) * MOTOR_SPEED_LIMIT, 0.0])
-    aileron, tail = nominal.surface_cmds_from_normalized([float(action[2]), float(action[3])],
-                                                         [float(action[4]), float(action[5])])
-    servos = [float(tilt_cmds[0]), float(tilt_cmds[1]), aileron[0], aileron[1], tail[0], tail[1]]
-    return GC.make_speeds_command(COMMAND_FLAGS, speeds, servos)
+def actuator_message(nominal, action):
+    """Policy action [pusher, aileron R, aileron L, elevator, rudder] in [-1, 1] -> trirotor manual command, as
+    GeneralCode drives the Strix: pusher thrust in [0, maxThrustPerPropeller] N, which the onboard mixer turns into
+    prop speed with the vehicle's prop model (so the prop and motorMaxSpeed limit it, as in the sim), and surface
+    angles from the PX4-style normalized deflections through the vehicle's servo calibration."""
+    thrust = 0.5 * (float(action[0]) + 1.0) * float(nominal.maxThrustPerPropeller)
+    aileron, tail = nominal.surface_angles_from_normalized([float(action[1]), float(action[2])],
+                                                           [float(action[3]), float(action[4])])
+    return GC.make_trimotor_manual_command(COMMAND_FLAGS, [thrust, 0.0], aileron, tail)
 
 
 def rotate_to_body(q, v):
@@ -153,7 +151,6 @@ class _Vehicle:
         self.max_motor_thrust = float(nominal.maxThrustPerPropeller)
         self.max_roll = float(nominal.stabilizeMaxRoll)
         self.max_pitch = float(nominal.stabilizeMaxPitch)
-        self.tilt_cmds = mixer.motor_servo_cmds_from_angles(MOTOR_ANGLES)
         self.aero_offset = np.array([nominal.aeroRefPointToComOffset_x, nominal.aeroRefPointToComOffset_y,
                                      nominal.aeroRefPointToComOffset_z])
         self.nominal_model = self._aero_model(nominal, nominal.aeroCoeffs)
@@ -196,20 +193,18 @@ class _Vehicle:
         return turbulence
 
     def _make_vehicle(self, c):
+        """Strix sim from the sampled constants. Strix_T rebuilds its servo calibrations and dynamics from the
+        vehicle type, so only what is passed here (mass, inertia, prop, aero model) is randomized."""
         timer = GC.ManualTimer()
-        servo = c.tiltServoDynamics
-        tri = GC.Trirotor(
+        tri = GC.Strix(
             timer, c.mass, np.array([c.inertia_xx, c.inertia_yy, c.inertia_zz]),
-            c.dx, c.dy1, c.dy2, c.dz, centre_of_mass_error=np.zeros(3),
+            motor_position=np.array([-c.dy2, 0.0, c.dz]),  # QuadcopterConstants: dy2 behind the CG, dz above it
             motor_min_speed=0.0, motor_max_speed=c.motorMaxSpeed,
             prop_thrust_from_speed_sqr=c.propellerThrustFromSpeedSqr,
             prop_torque_from_speed_sqr=c.propellerTorqueFromThrust * c.propellerThrustFromSpeedSqr,
             motor_time_const=c.motorTimeConst, motor_inertia=c.motorInertia,
-            servo_slew_rate=servo.slewRate, servo_time_constant=servo.timeConstant,
-            servo_kp=servo.Kp, servo_command_delay=servo.commandDelay,
-            lin_drag_coeff_b=np.array([c.linDragCoeffBx, c.linDragCoeffBy, c.linDragCoeffBz]),
             aero_model=self._aero_model(c, c.simAeroCoeffs), vehicle_id=VEHICLE_ID,
-            onboard_logic_period=self.dt, constants_override=c)
+            onboard_logic_period=self.dt)
         return timer, tri
 
     def _make_guidance(self):
@@ -313,15 +308,14 @@ class _Vehicle:
         """Commanded body rates and the PX4 expert's action for the current state."""
         self.cmd_ang_vel = self.att_ctrl.desired_angular_velocity(self.cmd_att, self.att, self.airspeed, 0.0)
         torque = self.rate_ctrl.desired_normalized_torques(self.cmd_ang_vel, self.ang_vel, self.airspeed, self.dt)
-        motor = max(min(0.5 * self.cmd_thrust, self.max_motor_thrust), 0.0)
-        speeds = self.mixer.propeller_speeds_from_thrust(np.array([motor, motor, 0.0]), MOTOR_ANGLES, self.airspeed_b)
+        thrust = max(min(self.cmd_thrust, self.max_motor_thrust), 0.0)  # all on the pusher
         aileron_cmds, tail_cmds = self.mixer.px4_control_surface_cmds(torque)
         aileron, tail = self.nominal.surface_normalized_from_cmds(aileron_cmds, tail_cmds)
-        self.expert_action = np.clip([2.0 * speeds[0] / MOTOR_SPEED_LIMIT - 1.0, 2.0 * speeds[1] / MOTOR_SPEED_LIMIT - 1.0,
+        self.expert_action = np.clip([2.0 * thrust / self.max_motor_thrust - 1.0,
                                       aileron[0], aileron[1], tail[0], tail[1]], -1.0, 1.0)
 
     def _command_message(self, action):
-        return actuator_message(self.nominal, self.tilt_cmds, action)
+        return actuator_message(self.nominal, action)
 
     def _apply_action(self, action):
         message = self._command_message(action)
@@ -388,7 +382,7 @@ class _Vehicle:
         error = self.ang_vel - self.cmd_ang_vel
         rate_cost = (self.rew["roll_vel_coeff"] * error[0] ** 2 + self.rew["pitch_vel_coeff"] * error[1] ** 2
                      + self.rew["yaw_vel_coeff"] * error[2] ** 2)
-        thrust_error = (float(np.sum(self.tri.motor_forces())) - self.cmd_thrust) / self.nominal.mass
+        thrust_error = (float(self.tri.motor_force()[0]) - self.cmd_thrust) / self.nominal.mass
         thrust_cost = self.rew["lin_accel_coeff"] * thrust_error ** 2
         oscillation_cost = self.rew["oscillate_coeff"] * float(np.sum((action - self.last_action) ** 2))
         reward = (rate_cost + thrust_cost + oscillation_cost + self.rew["survive_coeff"]) * self.dt

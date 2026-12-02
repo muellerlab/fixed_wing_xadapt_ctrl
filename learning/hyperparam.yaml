@@ -33,7 +33,7 @@ turbulence: # Dryden gusts (linear only), own random sequence per vehicle and ep
 observation_space:
   history_len: 100
   state_obs_size: 10
-  act_size: 6 # motor R, motor L, aileron R, aileron L, tail R, tail L
+  act_size: 5 # pusher, aileron R, aileron L, elevator, rudder (vehicle 130, Strix)
   env_obs_size: 10 
   latent_size: 8
 
