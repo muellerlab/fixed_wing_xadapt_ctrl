@@ -21,7 +21,7 @@ randomization: # uniform, +/- fraction of nominal, resampled every episode
 
 wind: # steady wind in the world frame
   enabled: true
-  max_speed: 10.0 # [m/s] horizontal: direction uniform, magnitude uniform in [0, max_speed]
+  max_speed: 5.0 # [m/s] horizontal: direction uniform, magnitude uniform in [0, max_speed]
   max_vertical: 0.0 # [m/s] vertical wind
   privileged: true # append wind to the teacher's physical parameters
 

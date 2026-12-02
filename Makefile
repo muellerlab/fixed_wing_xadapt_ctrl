@@ -8,7 +8,7 @@ docker_build:
 docker_run:
 	docker run -it --network host   --env="DISPLAY" --env="QT_X11_NO_MITSHM=1" --device=/dev/video0:/dev/video0 --volume="/tmp/.X11-unix:/tmp/.X11-unix:rw" --entrypoint /bin/bash xadaptctrl
 
-# Compiled GeneralCode trirotor sim (Python module `GeneralCode`, used by simulateC.py).
+# Compiled GeneralCode trirotor sim (Python module `GeneralCode`, used by src/simulateC.py).
 # No git here: third_party/GeneralCode must already be checked out (see README).
 PYTHON ?= python
 SIM_BUILD := trirotor_sim/build

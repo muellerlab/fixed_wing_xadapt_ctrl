@@ -43,22 +43,19 @@ git submodule update --init --recursive
 conda env create -f environment.yml
 conda activate xadap
 
-# Install py3dmath package (optional here: simulate.py / simulateC.py / animate.py
+# Install py3dmath package (optional here: src/simulateC.py and src/animate.py
 # already put third_party/py3dmath and third_party/pyplot3d on the path themselves)
 cd third_party/py3dmath
 rm -rf py3dmath.egg-info
 pip install -e .
 cd ../..
-
-# Run the simulation
-python simulate.py
 ```
 
-If successful, you should see the simulation of trajectory tracking with our controller.
+Then build the compiled sim and run `src/simulateC.py` (below).
 
 ## Compiled trirotor sim (GeneralCode)
 
-`simulateC.py` is a sanity check of the trirotor controllers and simulation from GeneralCode. This is used to validate that inhereted controllers and simulation interact with the environment as intended.
+`src/simulateC.py` is a sanity check of the trirotor controllers and simulation from GeneralCode. This is used to validate that inhereted controllers and simulation interact with the environment as intended.
 
 GeneralCode is the submodule `third_party/GeneralCode`.
 
@@ -73,8 +70,7 @@ Build the module (inside the `xadap` env), then run:
 sudo apt install cmake g++ libeigen3-dev   
 pip install pybind11 cmake                 
 make sim                                   # builds trirotor_sim/build/GeneralCode*.so
-python simulateC.py                        # forward flight at 15 m/s trim, all 4 controller variants
-python simulateC.py --mode hover           # level hover, both hover controllers
+python src/simulateC.py                    # vehicle 130 (Strix), forward flight at 15 m/s trim, all 4 controller variants
 ```
 
 `make sim_clean` removes the build. Rerun `make sim` after changing anything in `trirotor_sim/` or the submodule.
@@ -171,9 +167,14 @@ Each run saves the exact config it used in `saved/<run>/config.yaml`.
 
 ### Checking a trained policy
 
+`--policy` takes Phase 1 teachers (`.pth`) and Phase 2 students (`.pt`), one or several. The run folder's `RMS/` and `config.yaml` are loaded with each one. simulateC flies the nominal vehicle in still air, so a teacher sees `e = 0`, and a student builds its history online.
+
 ```bash
-python simulateC.py --policy learning/saved/PPO_<n>/Policy/iter_<i>.pth                    # policy + stock variants
-python simulateC.py --policy learning/saved/PPO_<n>/Policy/iter_<i>.pth --policy-stacks all --variants none
+python src/simulateC.py --policy learning/saved/PPO_<n>/Policy/iter_<i>.pth       # Phase 1 + stock variants
+python src/simulateC.py --policy learning/saved/Student_<m>/Deploy/iter_<i>.pt    # Phase 2 + stock variants
+python src/simulateC.py --variants none --policy learning/saved/PPO_<n>/Policy/iter_00888.pth \
+                                                 learning/saved/Student_<m>/Deploy/iter_00888.pt  # teacher vs student
+python src/simulateC.py --policy learning/saved/PPO_<n>/Policy/iter_<i>.pth --policy-stacks all --variants none
 ```
 
 ## Docker Setup
@@ -212,5 +213,5 @@ make docker_run
 If you are in the docker image , this project is already sourced and the project can be run as the following command;
 
 ```bash
-python3 simulate.py 
+make sim && python3 src/simulateC.py
 ```

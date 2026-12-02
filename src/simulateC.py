@@ -1,21 +1,23 @@
-"""GeneralCode's compiled trirotor simulator and controllers: every controller variant for a flight mode is flown from the same perturbed
-trim state, and the results are overlaid.
+"""GeneralCode's compiled simulator and controllers, flying vehicle 130 (Strix Stratosurfer: one pusher prop,
+ailerons, elevator, rudder) in forward flight. Every controller variant is flown from the same perturbed 15 m/s
+level-flight trim, and the results are overlaid.
 
-  --mode forward (default)  15 m/s level-flight trim from GeneralCode's flight condition solver
+  stock variants (onboard GeneralCode controllers)
       rates / solver   TrirotorFixedWingController.run              -> trirotorForwardWingCmd
-                       (onboard fixed-wing rate controller + forward mixer: motors, tilts, surfaces)
+                       (onboard fixed-wing rate controller + forward mixer: pusher, surfaces)
       px4 / solver     .run_attitude_setpoint                       -> trirotorAttitudeCmd
-                       (onboard PX4 attitude + rate controllers -> surfaces, motors fixed forward)
+                       (onboard PX4 attitude + rate controllers -> surfaces, pusher)
       rates / TECS     .run_tecs                                    -> trirotorForwardWingCmd
       px4 / TECS       .run_tecs_attitude_setpoint                  -> trirotorAttitudeCmd
 
-      hover is inherited from the xadapt repo but not used for fixed wing now    
-  --mode hover              level hover
-      trirotor         TrirotorController   -> trirotorTiltrotorCmd (onboard tiltrotor rate ctrl + mixer)
-      quad             QuadcopterController -> externalRatesCmd     (onboard external-rates mode)
-
-  --policy learning/saved/PPO_<n>/Policy/iter_<i>.pth [--policy-stacks px4-tecs ... | all]  = deploy trained policy 
-      policy / <stack> ; port policy into control stack functionality to replace that cooresponding rate controller + mixer
+  --policy PATH [PATH ...] [--policy-stacks px4-tecs ... | all]   trained policies in place of the onboard
+      rate controller + mixer, built like learning/env/init_trirotor_env.py:
+        Phase 1  learning/saved/PPO_<n>/Policy/iter_<i>.pth       teacher, sees the privileged parameters e
+                                                                  (the nominal vehicle in still air here: e = 0)
+        Phase 2  learning/saved/Student_<n>/Deploy/iter_<i>.pt    student (TorchScript), sees the state/action
+                                                                  history instead of e
+      Each run folder's RMS/iter_<i>.npz and config.yaml are loaded with it. Phase 1 and Phase 2 can be flown
+      side by side: --policy PPO_3/Policy/iter_00888.pth Student_2/Deploy/iter_00888.pt
 
   --variants ;
       can be used to graph specific controller variants for a simulation
@@ -35,10 +37,10 @@ import matplotlib.pyplot as plt
 import pandas as pd
 from scipy.spatial.transform import Rotation as R
 
-REPO_DIR = os.path.dirname(os.path.abspath(__file__))
-# compiled module, then this repo's submodules in third_party/ (py3dmath, pyplot3d)
+REPO_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # this file is in src/
+# compiled module, the repo root (learning/), then this repo's submodules in third_party/ (py3dmath, pyplot3d)
 _THIRD_PARTY = os.path.join(REPO_DIR, "third_party")
-sys.path[:0] = [os.path.join(REPO_DIR, "trirotor_sim", "build"),
+sys.path[:0] = [os.path.join(REPO_DIR, "trirotor_sim", "build"), REPO_DIR,
                 os.path.join(_THIRD_PARTY, "py3dmath"), _THIRD_PARTY]
 try:
     import GeneralCode
@@ -49,35 +51,30 @@ except ImportError as e:
 #CLI FLAGS
 #=============================================================================
 parser = argparse.ArgumentParser()
-parser.add_argument("--mode", choices=["forward", "hover"], default="forward",
-                    help="flight mode whose controller variants are compared (default: forward)")
 parser.add_argument("--no-animate", action="store_true",
-                    help="skip the 3D animation (hover mode, or forward mode with --policy and --variants none)")
+                    help="skip the 3D animation (it runs for a single policy on its own: --policy P --variants none)")
 POLICY_STACKS = collections.OrderedDict([  # name -> (onboard, guidance, label)
     ("rates-solver", ("rates", "solver", "rates / solver")),
     ("px4-solver", ("px4", "solver", "px4 / solver")),
     ("rates-tecs", ("rates", "tecs", "rates / TECS")),
     ("px4-tecs", ("px4", "tecs", "px4 / TECS")),
 ])
-parser.add_argument("--policy", help="trained policy (learning/saved/PPO_<n>/Policy/iter_<i>.pth) to fly in place of "
-                                     "the onboard rate controller + mixer (forward mode)")
+parser.add_argument("--policy", nargs="+", default=[],
+                    help="trained policies to fly in place of the onboard rate controller + mixer: Phase 1 "
+                         "learning/saved/PPO_<n>/Policy/iter_<i>.pth and/or Phase 2 "
+                         "learning/saved/Student_<n>/Deploy/iter_<i>.pt")
 parser.add_argument("--policy-stacks", nargs="+", choices=list(POLICY_STACKS) + ["all"], default=["px4-tecs"],
-                    help="offboard stacks to fly the policy under (default px4-tecs, the one it was trained under)")
+                    help="offboard stacks to fly the policies under (default px4-tecs, the one they are trained under)")
 parser.add_argument("--variants", nargs="+", choices=list(POLICY_STACKS) + ["all", "none"], default=["all"],
-                    help="stock forward-mode variants to fly (default all; none = only the policy variants)")
+                    help="stock variants to fly (default all; none = only the policy variants)")
 parser.add_argument("--velocity-change", nargs=4, type=float, metavar=("T", "VX", "VY", "VZ"),
-                    help="at T s after release, switch the forward-flight reference to velocity (VX, VY, VZ) [m/s], "
+                    help="at T s after release, switch the reference to velocity (VX, VY, VZ) [m/s], "
                          "a new straight line from the planned switch point")
 args = parser.parse_args()
-forward = args.mode == "forward"
-if args.policy and not forward:
-    parser.error("--policy is for forward flight only")
 if "all" in args.policy_stacks:
     args.policy_stacks = list(POLICY_STACKS)
-if not forward and args.variants != ["all"]:
-    parser.error("--variants is for forward flight only")
 args.variants = list(POLICY_STACKS) if "all" in args.variants else [v for v in args.variants if v != "none"]
-if forward and not args.variants and not args.policy:
+if not args.variants and not args.policy:
     parser.error("--variants none leaves nothing to fly without --policy")
 
 np.random.seed(5)
@@ -97,10 +94,8 @@ def ypr_from_quat(q):
 # Simulation settings
 #==============================================================================
 dt = 0.002
-endTime = 10 if forward else 5  # [s] logged time after release
+endTime = 10  # [s] logged time after release
 if args.velocity_change is not None:
-    if not forward:
-        parser.error("--velocity-change is for forward flight only")
     if not 0 < args.velocity_change[0] < endTime or np.linalg.norm(args.velocity_change[1:]) == 0:
         parser.error("--velocity-change needs 0 < T < {} s and a non-zero velocity".format(endTime))
 
@@ -112,7 +107,7 @@ warmup_us = 2000000        # held on the trim state while the actuators settle
 #==============================================================================
 # Vehicle (GeneralCode constants; fields of `consts` can be randomized here)
 #==============================================================================
-vehicleId = 118  # DARPA trirotor (DarpaConstants::Trirotor veh1)
+vehicleId = 130  # Strix Stratosurfer (QC_TYPE_STRATOSURFER), as learning/env/init_trirotor_env.py
 consts = GeneralCode.QuadcopterConstants(vehicleId)
 
 aeroOffset = np.array([consts.aeroRefPointToComOffset_x,
@@ -129,43 +124,32 @@ groundWind = np.zeros(3)
 
 
 def make_vehicle():
+    """GeneralCode's Strix sim, set up as the training env builds it (nominal constants)."""
     timer = GeneralCode.ManualTimer()
-    servo = consts.tiltServoDynamics
-    trirotor = GeneralCode.Trirotor(
+    strix = GeneralCode.Strix(
         timer, consts.mass, np.array([consts.inertia_xx, consts.inertia_yy, consts.inertia_zz]),
-        consts.dx, consts.dy1, consts.dy2, consts.dz,
-        centre_of_mass_error=np.zeros(3),
+        motor_position=np.array([-consts.dy2, 0.0, consts.dz]),  # dy2 behind the CG, dz above it
         motor_min_speed=0.0, motor_max_speed=consts.motorMaxSpeed,
         prop_thrust_from_speed_sqr=consts.propellerThrustFromSpeedSqr,
         prop_torque_from_speed_sqr=consts.propellerTorqueFromThrust * consts.propellerThrustFromSpeedSqr,
         motor_time_const=consts.motorTimeConst, motor_inertia=consts.motorInertia,
-        servo_slew_rate=servo.slewRate, servo_time_constant=servo.timeConstant,
-        servo_kp=servo.Kp, servo_command_delay=servo.commandDelay,
-        lin_drag_coeff_b=np.array([consts.linDragCoeffBx, consts.linDragCoeffBy, consts.linDragCoeffBz]),
-        aero_model=simAeroModel, vehicle_id=vehicleId,
-        onboard_logic_period=dt, constants_override=consts)  # onboard logic knows the true constants
-    return timer, trirotor
+        aero_model=simAeroModel, vehicle_id=vehicleId, onboard_logic_period=dt)
+    return timer, strix
 
 
 #==============================================================================
 # Trim state and initial condition
 #==============================================================================
-if forward:
-    airspeed = 15.0   # [m/s] (no wind: equal to ground speed)
-    altitude = 20.0   # [m]
-    velTrim = np.array([airspeed, 0.0, 0.0])  # heading +x
-    pos0 = np.array([0.0, 0.0, altitude])
-    # level flight: required proper acceleration = gravity only
-    trim = GeneralCode.CoordinatedFlightConditionSolver(ctrlAeroModel).solve(
-        velTrim, np.array([0.0, 0.0, 9.81]))
-    attTrim = trim.att
-    print("Trim at {} m/s: yaw/pitch/roll {} deg, alpha {:.2f} deg, thrust {:.3f}, status {}".format(
-        airspeed, np.round(np.degrees(ypr_from_quat(attTrim)), 2), np.degrees(trim.alpha), trim.T,
-        trim.status.name))
-else:
-    velTrim = np.zeros(3)
-    pos0 = np.array([0.0, 0.0, 2.0])
-    attTrim = np.array([1.0, 0.0, 0.0, 0.0])  # level, yaw 0
+airspeed = 15.0   # [m/s] (no wind: equal to ground speed)
+altitude = 20.0   # [m]
+velTrim = np.array([airspeed, 0.0, 0.0])  # heading +x
+pos0 = np.array([0.0, 0.0, altitude])
+# level flight: required proper acceleration = gravity only
+trim = GeneralCode.CoordinatedFlightConditionSolver(ctrlAeroModel).solve(velTrim, np.array([0.0, 0.0, 9.81]))
+attTrim = trim.att
+print("Trim at {} m/s: yaw/pitch/roll {} deg, alpha {:.2f} deg, thrust {:.3f}, status {}".format(
+    airspeed, np.round(np.degrees(ypr_from_quat(attTrim)), 2), np.degrees(trim.alpha), trim.T,
+    trim.status.name))
 
 yprTrim = ypr_from_quat(attTrim)
 yprInit = yprTrim + np.radians(np.random.uniform(-30, 30, 3))
@@ -191,58 +175,81 @@ def trim_position(t_rel):
 
 
 def hold_reference(pos, t_rel):
-    """Reference holding the trim condition. Forward flight is path following along the current straight
-    segment, the zero-curvature case of GeneralCode's LoiterTrajectory::GetReference: the reference
-    is the point on the line closest to the vehicle (so no along-track error, only cross-track and
-    height error), moving at the segment velocity. Hover keeps the start point."""
-    if forward:
-        start, _, vel = reference_segment(t_rel)
-        trackDir = vel / np.linalg.norm(vel)
-        return start + np.dot(pos - start, trackDir) * trackDir, vel, np.zeros(3)
-    return pos0, velTrim, np.zeros(3)
+    """Reference holding the trim condition: path following along the current straight segment, the
+    zero-curvature case of GeneralCode's LoiterTrajectory::GetReference. The reference is the point on the
+    line closest to the vehicle (so no along-track error, only cross-track and height error), moving at the
+    segment velocity."""
+    start, _, vel = reference_segment(t_rel)
+    trackDir = vel / np.linalg.norm(vel)
+    return start + np.dot(pos - start, trackDir) * trackDir, vel, np.zeros(3)
 
 
 class TrainedPolicy:
-    """A trained policy (learning/) in place of the onboard rate controller and mixer, built like
-    learning/env/init_trirotor_env.py: commanded body rates -> policy -> trirotorSpeedsCmd, every step."""
+    """A trained policy (learning/) in place of the onboard rate controller and mixer, fed exactly as
+    learning/env/init_trirotor_env.py feeds it: commanded body rates -> policy -> manual command, every step.
+
+    Phase 1 (.pth, PartitionedPolicy): normalised [x_t, a_{t-1}, e]. e is the privileged parameter vector
+        (fractional deviations of mass, inertia, prop, motor from nominal, then wind / max_speed if privileged);
+        simulateC flies the nominal vehicle in still air, so e = 0.
+    Phase 2 (.pt, TorchScript DeployPolicy): normalised [x_t, a_{t-1} | x_k, a_{k-1} for k = t-H ... t-1],
+        history oldest first, each step normalised with the RMS of [x_t, a_{t-1}] (as TrirotorEnv)."""
 
     def __init__(self, path):
         import torch
         from ruamel.yaml import YAML
-        from stable_baselines3.ppo.policies import MlpPolicy
         from learning.env import init_trirotor_env as env
-        self.env = env
+        self.env, self.torch = env, torch
 
-        saved = torch.load(path, map_location="cpu", weights_only=False)
-        self.policy = MlpPolicy(**saved["data"])
-        self.policy.action_net = torch.nn.Sequential(self.policy.action_net, torch.nn.Tanh())
-        self.policy.load_state_dict(saved["state_dict"])
-        self.policy.eval()
+        path = os.path.abspath(path)
+        run_dir = os.path.dirname(os.path.dirname(path))  # learning/saved/PPO_<n> or Student_<n>
+        iteration = os.path.splitext(os.path.basename(path))[0]
+        self.phase = 2 if path.endswith(".pt") else 1
+        self.label = "P{} {} {}".format(self.phase, os.path.basename(run_dir), iteration)
 
-        run_dir = os.path.dirname(os.path.dirname(os.path.abspath(path)))  # learning/saved/PPO_<n>
-        rms = np.load(os.path.join(run_dir, "RMS", os.path.splitext(os.path.basename(path))[0] + ".npz"))
-        self.obs_mean, self.obs_std = rms["mean"], np.sqrt(rms["var"] + 1e-8)
         cfg = YAML(typ="safe").load(open(os.path.join(run_dir, "config.yaml")))
         sim, space = cfg["simulation"], cfg["observation_space"]
         if abs(float(sim["sim_dt"]) - dt) > 1e-9:
             raise ValueError("policy trained at sim_dt {}, simulateC runs at dt {}".format(sim["sim_dt"], dt))
-        if space["act_size"] != env.ACTION_SIZE:
-            raise ValueError("policy has {} outputs; this needs a {}-actuator policy (motors + surfaces)".format(
-                space["act_size"], env.ACTION_SIZE))
-        obs_size = space["state_obs_size"] + space["act_size"] + space["env_obs_size"]
-        if obs_size != self.policy.observation_space.shape[0]:
-            raise ValueError("config.yaml observation size {} does not match the policy's {}".format(
-                obs_size, self.policy.observation_space.shape[0]))
-        self.com_delay = int(round(float(sim["com_latency"]) / dt))
-        self.parameters = np.zeros(space["env_obs_size"])  # simulateC flies the nominal vehicle
+        if int(space["act_size"]) != env.ACTION_SIZE:
+            raise ValueError("{} has {} outputs; vehicle {} needs {} (pusher, ailerons R/L, elevator, rudder): "
+                             "was it trained on another vehicle?".format(path, space["act_size"], vehicleId,
+                                                                         env.ACTION_SIZE))
+        self.step_size = int(space["state_obs_size"]) + int(space["act_size"])  # [x_t, a_{t-1}]
+        env_size = int(space["env_obs_size"])
 
+        rms = np.load(os.path.join(run_dir, "RMS", iteration + ".npz"))
+        if rms["mean"].shape[0] != self.step_size + env_size:
+            raise ValueError("RMS size {} does not match config.yaml's observation size {}".format(
+                rms["mean"].shape[0], self.step_size + env_size))
+        self.obs_mean, self.obs_std = rms["mean"], np.sqrt(rms["var"] + 1e-8)
+
+        if self.phase == 1:
+            from learning.policy import PartitionedPolicy
+            saved = torch.load(path, map_location="cpu", weights_only=False)
+            self.policy = PartitionedPolicy(**saved["data"])
+            self.policy.action_net = torch.nn.Sequential(self.policy.action_net, torch.nn.Tanh())  # as Phase 1
+            self.policy.load_state_dict(saved["state_dict"], strict=True)
+            self.policy.eval()
+            if self.policy.observation_space.shape[0] != self.step_size + env_size:
+                raise ValueError("config.yaml observation size {} does not match the policy's {}".format(
+                    self.step_size + env_size, self.policy.observation_space.shape[0]))
+            self.parameters = np.zeros(env_size)  # nominal vehicle, no wind
+        else:
+            self.policy = torch.jit.load(path, map_location="cpu").eval()
+            self.history_len = int(space["history_len"])
+            self.history = collections.deque(maxlen=self.history_len)
+            self.hist_mean = np.tile(self.obs_mean[:self.step_size], self.history_len)
+            self.hist_std = np.tile(self.obs_std[:self.step_size], self.history_len)
+            with torch.no_grad():  # fails here, not mid-flight, if the history length does not match
+                self.policy(torch.zeros(1, self.step_size * (1 + self.history_len)))
+
+        self.com_delay = int(round(float(sim["com_latency"]) / dt))
         self.att_ctrl = GeneralCode.PX4FixedWingAttitudeController()
-        self.tilt_cmds = GeneralCode.TrirotorMixer(consts).motor_servo_cmds_from_angles(env.MOTOR_ANGLES)
         self.mode = "attitude"
         self.cmd_att, self.cmd_thrust = self._limit(attTrim), float(trim.T)
         self.cmd_ang_vel = np.zeros(3)
         self.prev_vel = velTrim.copy()
-        self.last_action = np.zeros(space["act_size"])
+        self.last_action = np.zeros(env.ACTION_SIZE)
         self.queue = collections.deque()
 
     def _limit(self, att):
@@ -260,8 +267,26 @@ class TrainedPolicy:
         else:
             self.cmd_ang_vel = np.array(value, dtype=float)
 
+    def _act(self, state):
+        """[x_t, a_{t-1}] (raw) -> action, in the training observation layout."""
+        if self.phase == 1:
+            raw = np.concatenate((state, self.parameters))
+            obs = np.clip((raw - self.obs_mean) / self.obs_std, -10.0, 10.0).astype(np.float32)
+            action, _ = self.policy.predict(obs, deterministic=True)
+            return np.asarray(action, dtype=float)
+        if not self.history:  # first step: no past yet, repeat the current one
+            self.history.extend([state] * self.history_len)
+        current = np.clip((state - self.obs_mean[:self.step_size]) / self.obs_std[:self.step_size], -10.0, 10.0)
+        past = np.clip((np.concatenate(self.history) - self.hist_mean) / self.hist_std, -10.0, 10.0)
+        with self.torch.no_grad():
+            x = self.torch.as_tensor(np.concatenate((current, past)), dtype=self.torch.float32)[None]
+            action = self.policy(x)[0].numpy()
+        # the history seen at the next step ends with this step's [x_t, a_{t-1}] (TrirotorEnv._push_history)
+        self.history.append(state)
+        return action.astype(float)
+
     def step(self, tri):
-        """One onboard step: observation (training order) -> action -> trirotorSpeedsCmd. Returns the commanded rates."""
+        """One onboard step: observation (training order) -> action -> manual command. Returns the commanded rates."""
         env = self.env
         att, vel, ang_vel = tri.attitude(), tri.velocity(), tri.angular_velocity()
         airspeed_b = env.rotate_to_body(att, vel)
@@ -272,21 +297,19 @@ class TrainedPolicy:
         if self.mode == "attitude":
             self.cmd_ang_vel = self.att_ctrl.desired_angular_velocity(self.cmd_att, att, airspeed, 0.0)
 
-        raw = np.concatenate(([ang_vel[0], ang_vel[1], ang_vel[2], proper_acc_x, self.cmd_ang_vel[0],
-                               self.cmd_ang_vel[1], self.cmd_ang_vel[2], self.cmd_thrust, airspeed, alpha],
-                              self.last_action, self.parameters))
-        obs = np.clip((raw - self.obs_mean) / self.obs_std, -10.0, 10.0).astype(np.float32)
-        action, _ = self.policy.predict(obs, deterministic=True)
-        self.last_action = np.asarray(action, dtype=float)
+        state = np.concatenate(([ang_vel[0], ang_vel[1], ang_vel[2], proper_acc_x, self.cmd_ang_vel[0],
+                                 self.cmd_ang_vel[1], self.cmd_ang_vel[2], self.cmd_thrust, airspeed, alpha],
+                                self.last_action))
+        self.last_action = self._act(state)
 
-        self.queue.append(env.actuator_message(consts, self.tilt_cmds, self.last_action))
+        self.queue.append(env.actuator_message(consts, self.last_action))
         if len(self.queue) > self.com_delay:
             tri.set_command_radio_msg(self.queue.popleft())
         return self.cmd_ang_vel
 
 
 #==============================================================================
-# Controller variants: each returns a function trirotor -> (cmd_ang_vel, radio message)
+# Controller variants: each returns a function vehicle -> (cmd_ang_vel, radio message)
 #==============================================================================
 def forward_controller(onboard, guidance, policy=None):
     fw = consts.fixedWingControlConsts
@@ -348,57 +371,21 @@ def forward_controller(onboard, guidance, policy=None):
     return command
 
 
-def hover_trirotor_controller():
-    ctrl = GeneralCode.TrirotorController(ctrlAeroModel)
-    ctrl.set_parameters(consts.posControl_natFreq, consts.posControl_damping,
-                        consts.attControl_timeConst_x, consts.attControl_timeConst_y,
-                        consts.attControl_timeConst_z, consts.attControl_integralGain,
-                        consts.attControl_integralLimit_x, consts.attControl_integralLimit_y,
-                        consts.attControl_integralLimit_z)
-
-    def command(tri, t_rel):
-        desPos, desVel, desAcc = hold_reference(tri.position(), t_rel)
-        angVel, verticalThrust, forwardThrust = ctrl.run(
-            tri.position(), tri.velocity(), tri.attitude(), desPos, desVel, desAcc, 0.0, yprTrim[0],
-            offboardPeriod_us * 1e-6)
-        return angVel, GeneralCode.make_tiltrotor_command(cmdFlags, verticalThrust, forwardThrust, angVel)
-
-    return command
-
-
-def hover_quad_controller():
-    ctrl = GeneralCode.QuadcopterController()
-    ctrl.set_parameters(consts.posControl_natFreq, consts.posControl_damping,
-                        consts.attControl_timeConst_xy, consts.attControl_timeConst_z)
-
-    def command(tri, t_rel):
-        desPos, desVel, desAcc = hold_reference(tri.position(), t_rel)
-        angVel, thrust = ctrl.run(tri.position(), tri.velocity(), tri.attitude(),
-                                  desPos, desVel, desAcc, yprTrim[0])
-        return angVel, GeneralCode.make_rates_command(cmdFlags, thrust, angVel)
-
-    return command
-
-
-if forward:
-    variants = collections.OrderedDict([
-        ("rates / solver", lambda: forward_controller("rates", "solver")),
-        ("px4 / solver", lambda: forward_controller("px4", "solver")),
-        ("rates / TECS", lambda: forward_controller("rates", "tecs")),
-        ("px4 / TECS", lambda: forward_controller("px4", "tecs")),
-    ])
-    selected = [POLICY_STACKS[v][2] for v in args.variants]  # --variants, same names as --policy-stacks
-    variants = collections.OrderedDict((name, make) for name, make in variants.items() if name in selected)
-    if args.policy:
-        for stack in args.policy_stacks:
-            onboard, guidance, label = POLICY_STACKS[stack]
-            variants["policy / " + label] = (
-                lambda o=onboard, g=guidance: forward_controller(o, g, TrainedPolicy(args.policy)))
-else:
-    variants = collections.OrderedDict([
-        ("trirotor", hover_trirotor_controller),
-        ("quad", hover_quad_controller),
-    ])
+variants = collections.OrderedDict([
+    ("rates / solver", lambda: forward_controller("rates", "solver")),
+    ("px4 / solver", lambda: forward_controller("px4", "solver")),
+    ("rates / TECS", lambda: forward_controller("rates", "tecs")),
+    ("px4 / TECS", lambda: forward_controller("px4", "tecs")),
+])
+selected = [POLICY_STACKS[v][2] for v in args.variants]  # --variants, same names as --policy-stacks
+variants = collections.OrderedDict((name, make) for name, make in variants.items() if name in selected)
+for policy_path in args.policy:
+    label = TrainedPolicy(policy_path).label  # loads once up front, so a bad file fails before any flight
+    for stack in args.policy_stacks:
+        onboard, guidance, stack_label = POLICY_STACKS[stack]
+        # a fresh policy per variant: its history and command queue start empty
+        variants["{} / {}".format(label, stack_label)] = (
+            lambda o=onboard, g=guidance, p=policy_path: forward_controller(o, g, TrainedPolicy(p)))
 
 
 #==============================================================================
@@ -423,7 +410,7 @@ def run_variant(make_command):
     numSteps = int(endTime / dt)
     h = {k: np.zeros([numSteps, n]) for k, n in [
         ("time", 1), ("pos", 3), ("posErr", 3), ("vel", 3), ("att", 3), ("angVel", 3),
-        ("motForces", 3), ("tilt", 2), ("aileron", 2), ("tail", 2), ("cmdAngVel", 3)]}
+        ("pusher", 1), ("aileron", 2), ("tail", 2), ("cmdAngVel", 3)]}
 
     set_state(tri, trim_position(-warmup_us * 1e-6), velTrim, attTrim, np.zeros(3))
     radioQueue = collections.deque()  # (delivery time [us], radio message)
@@ -475,8 +462,7 @@ def run_variant(make_command):
         h["vel"][index] = tri.velocity()
         h["att"][index] = tri.euler_ypr()
         h["angVel"][index] = tri.angular_velocity()
-        h["motForces"][index] = tri.motor_forces()
-        h["tilt"][index] = tri.tilt_angles()
+        h["pusher"][index] = tri.motor_force()[0]
         h["aileron"][index] = tri.aileron_angles()
         h["tail"][index] = tri.tail_angles()
         h["cmdAngVel"][index] = cmdAngVel
@@ -488,7 +474,7 @@ results = collections.OrderedDict()
 for name, make_command in variants.items():
     results[name] = run_variant(make_command)
     h = results[name]
-    print("{:15s} final pos err (x, y, z) {} m, speed {:.2f} m/s, yaw/pitch/roll {} deg".format(
+    print("{:40s} final pos err (x, y, z) {} m, speed {:.2f} m/s, yaw/pitch/roll {} deg".format(
         name, np.round(h["posErr"][-1], 3), np.linalg.norm(h["vel"][-1]),
         np.round(np.degrees(h["att"][-1]), 2)))
 
@@ -497,7 +483,7 @@ for name, make_command in variants.items():
 #==============================================================================
 deg = 180 / np.pi
 panels = [  # (column, row, label, function of history)
-    (0, 0, 'x - trim [m]' if forward else 'x err [m]', lambda h: h["posErr"][:, 0]),
+    (0, 0, 'x - trim [m]', lambda h: h["posErr"][:, 0]),
     (0, 1, 'y err [m]', lambda h: h["posErr"][:, 1]),
     (0, 2, 'z err [m]', lambda h: h["posErr"][:, 2]),
     (0, 3, 'Speed [m/s]', lambda h: np.linalg.norm(h["vel"], axis=1)),
@@ -507,10 +493,10 @@ panels = [  # (column, row, label, function of history)
     (1, 0, 'p [rad/s]', lambda h: h["angVel"][:, 0]),
     (1, 1, 'q [rad/s]', lambda h: h["angVel"][:, 1]),
     (1, 2, 'r [rad/s]', lambda h: h["angVel"][:, 2]),
-    (1, 3, 'Motor forces\n0+1+2 [N]', lambda h: h["motForces"].sum(axis=1)),
-    (1, 4, 'Tilt (right)\n[deg]', lambda h: h["tilt"][:, 0] * deg),
-    (1, 5, 'Aileron (right)\n[deg]', lambda h: h["aileron"][:, 0] * deg),
-    (1, 6, 'Ruddervator\n(right) [deg]', lambda h: h["tail"][:, 0] * deg),
+    (1, 3, 'Pusher thrust [N]', lambda h: h["pusher"][:, 0]),
+    (1, 4, 'Aileron (right)\n[deg]', lambda h: h["aileron"][:, 0] * deg),
+    (1, 5, 'Elevator [deg]', lambda h: h["tail"][:, 0] * deg),
+    (1, 6, 'Rudder [deg]', lambda h: h["tail"][:, 1] * deg),
 ]
 trimLines = {(0, 3): np.linalg.norm(velTrim), (0, 4): yprTrim[2] * deg,
              (0, 5): yprTrim[1] * deg, (0, 6): yprTrim[0] * deg}
@@ -523,7 +509,7 @@ if args.velocity_change is not None:
                 (0, 6): yprTrim[0] * deg + np.degrees(np.arctan2(velRef[:, 1], velRef[:, 0]))}
 
 fig, ax = plt.subplots(7, 2, sharex=True, figsize=(13, 14))
-fig.suptitle("simulateC: {} mode, controller variants".format(args.mode))
+fig.suptitle("simulateC: vehicle {} (Strix), controller variants".format(vehicleId))
 for col, row, label, f in panels:
     a = ax[row, col]
     for i, (name, h) in enumerate(results.items()):
@@ -542,7 +528,7 @@ fig.tight_layout()
 plt.show()
 
 #==============================================================================
-# Save the data (data/trirotor_data.csv; one block of rows per variant)
+# Save the data (data/strix_data.csv; one block of rows per variant)
 #==============================================================================
 frames = []
 for name, h in results.items():
@@ -559,15 +545,14 @@ for name, h in results.items():
         'Pitch': h["att"][:, 1],
         'Roll': h["att"][:, 2],
     }))
-data_path = os.path.join(REPO_DIR, 'data', 'trirotor_data.csv')
+data_path = os.path.join(REPO_DIR, 'data', 'strix_data.csv')
+os.makedirs(os.path.dirname(data_path), exist_ok=True)
 pd.concat(frames).to_csv(data_path, index=False)
 print("Saved {}".format(data_path))
 
 #==============================================================================
-# Animate the first variant.
-#   hover:   fixed +/-2 m world view
-#   forward: view moving with the vehicle (vehicle centred, axes and reference line scroll), only when a
-#            policy is flown on its own (--policy ... --variants none)
+# Animate a policy flown on its own (--policy P --variants none, one policy and stack): view moving with
+# the vehicle (vehicle centred, axes and reference line scroll)
 #==============================================================================
 def animation_history(name):
     """(times, positions 3xN, attitudes 3x3xN) of one variant, from the saved CSV."""
@@ -589,19 +574,13 @@ def animation_history(name):
 
 if args.no_animate:
     pass
-elif forward:
-    if args.policy and not args.variants:
-        from animate import animate_forward_flight_history
+elif args.policy and not args.variants:
+    from animate import animate_forward_flight_history
 
-        name = next(iter(results))
-        times, x, Rm = animation_history(name)
-        animate_forward_flight_history(times, x, Rm, ref_point=pos0, ref_dir=velTrim,
-                                       reference=lambda t: reference_segment(t)[0::2],
-                                       speeds=np.linalg.norm(results[name]["vel"], axis=1))
-    else:
-        print("Forward animation skipped: it runs for a policy on its own (--policy ... --variants none).")
+    name = next(iter(results))
+    times, x, Rm = animation_history(name)
+    animate_forward_flight_history(times, x, Rm, ref_point=pos0, ref_dir=velTrim,
+                                   reference=lambda t: reference_segment(t)[0::2],
+                                   speeds=np.linalg.norm(results[name]["vel"], axis=1))
 else:
-    from animate import animate_quadcopter_history
-
-    times, x, Rm = animation_history(next(iter(results)))
-    animate_quadcopter_history(times, x, Rm, arm_length=0.4)
+    print("Animation skipped: it runs for a policy on its own (--policy ... --variants none).")

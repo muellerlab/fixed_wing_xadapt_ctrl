@@ -241,7 +241,7 @@ class _Vehicle:
 
     def reset(self, ypr_offset=None):
         """Start at the 15 m/s trim of the sampled vehicle, held while the actuators settle, then released
-        with a perturbed attitude (as simulateC.py)."""
+        with a perturbed attitude (as src/simulateC.py)."""
         c, fractions = self._sample_constants()
         self.wind = self._sample_wind()  # steady, world frame
         self.wind_total = self.wind.copy()  # steady + gust, what the sim is given
