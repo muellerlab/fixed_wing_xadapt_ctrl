@@ -158,13 +158,22 @@ W&B group: `phase2`.
 | `randomization` | per-episode ± ranges on mass, inertias, thrust/torque coefficients, motor time constant |
 | `wind`, `turbulence` | steady wind (and whether the teacher gets it as privileged info), Dryden gusts |
 | `velocity_change` | one switch per episode, at a uniform time in `switch_t`, from the 15 m/s trim line to a new line at `[15, vy, vz]` m/s, with `vy`, `vz` uniform within ± `lateral_max`, `vertical_max` (episodes start at 100 m) |
-| `observation_space` | `history_len` (Phase 2 history length), observation, action and latent sizes |
+| `observation_space` | `command_mode` (see below), `history_len` (Phase 2 history length), observation, action and latent sizes |
 | `policy` | Phase 1 network sizes (`env_net_arch`, `pi_arch`, `vf_arch`) |
 | `ppo` | Phase 1 `total_timesteps`, `BC_decay_timesteps` |
 | `dagger` | Phase 2 encoder (`encoder.type`: `mlp` uses `hidden`, `cnn` uses `proj`, `channels`, `kernels`, `strides`), budget, optimiser, eval/save intervals |
-| `rewards` | reward coefficients |
+| `rewards` | reward coefficients: `*_vel_coeff` (rate tracking, rates mode), `*_att_coeff` (attitude tracking, attitude mode), thrust, oscillation, survival, crash |
 
 Each run saves the exact config it used in `saved/<run>/config.yaml`.
+
+**Command mode** (`observation_space.command_mode`). This setting chooses what the policy is commanded with. The expert (PX4 attitude → rate controller → mixer) is the same in both modes.
+
+| Mode | Policy replaces | State x_t | `state_obs_size` | Tracking reward |
+|---|---|---|---|---|
+| `rates` (default) | rate controller + mixer | gyro, proper_acc_x, commanded body rates, cmd_thrust, airspeed, alpha | 10 | `*_vel_coeff` × rate error² |
+| `attitude` | attitude + rate controller + mixer | gyro, proper_acc_x, commanded attitude quaternion, measured attitude quaternion, cmd_thrust, airspeed, alpha | 15 | `*_att_coeff` × body-frame attitude error² |
+
+Quaternions are `(w, x, y, z)`, as in GeneralCode, with w ≥ 0. Both modes log `rate_rmse` and `att_rmse` (rad) in their evals. Guidance assumes no wind, so in wind the commanded yaw follows the ground track while the aircraft crabs. If `yaw_att_coeff` penalises that too much, lower it.
 
 ### Checking a trained policy
 
@@ -177,6 +186,8 @@ python src/simulateC.py --variants none --policy learning/saved/PPO_<n>/Policy/i
                                                  learning/saved/Student_<m>/Deploy/iter_00888.pt  # teacher vs student
 python src/simulateC.py --policy learning/saved/PPO_<n>/Policy/iter_<i>.pth --policy-stacks all --variants none
 ```
+
+Policies trained with `command_mode: attitude` need the attitude setpoint, so they only fly on the `px4-*` stacks; simulateC rejects the `rates-*` stacks for them. On a px4 stack, simulateC also prints each policy's attitude-error RMS.
 
 ## Docker Setup
 

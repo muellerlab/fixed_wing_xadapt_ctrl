@@ -183,7 +183,7 @@ class DAGGER:
         self.student.eval()
         env = self.eval_env
         prefix = "eval_teacher" if teacher_flies else "eval"
-        returns, lengths, crashes, rate_rmse, z_errors, action_gaps = [], [], [], [], [], []
+        returns, lengths, crashes, rate_rmse, att_rmse, z_errors, action_gaps = [], [], [], [], [], [], []
         path_keys = ("path_y_iae", "path_z_iae", "path_y_rmse", "path_z_rmse")
         path = {key: [] for key in path_keys}
         obs = env.reset()
@@ -201,6 +201,7 @@ class DAGGER:
                 lengths.append(infos[0]["episode"]["l"])
                 crashes.append(infos[0]["crashed"])
                 rate_rmse.append(infos[0]["rate_rmse"])
+                att_rmse.append(infos[0]["att_rmse"])
                 for key in path_keys:
                     path[key].append(infos[0][key])
         metrics = {
@@ -208,6 +209,7 @@ class DAGGER:
             prefix + "/ep_length": float(np.mean(lengths)),
             prefix + "/crash_fraction": float(np.mean(crashes)),
             prefix + "/rate_rmse": float(np.mean(rate_rmse)),
+            prefix + "/att_rmse": float(np.mean(att_rmse)),  # rad, body-frame attitude error
             prefix + "/z_mse": float(np.mean(z_errors)),
             prefix + "/action_gap": float(np.mean(action_gaps)),
         }

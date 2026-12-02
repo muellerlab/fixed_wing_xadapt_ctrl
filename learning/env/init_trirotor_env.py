@@ -12,6 +12,13 @@ example:
   where
 PX4 rate controller + mixer -> expert action in the same 5 outputs, used for behaviour cloning
 Actions, in [-1, 1]: [pusher, aileron R, aileron L, elevator, rudder].
+
+observation_space.command_mode chooses what the policy is commanded with (see state_vector):
+  rates (default)  the policy sees the PX4 attitude controller's commanded body rates and is rewarded for rate
+                   tracking: it replaces the rate controller and mixer
+  attitude         the policy sees the offboard attitude setpoint and the measured attitude and is rewarded for
+                   attitude tracking: it replaces the attitude controller, rate controller and mixer
+The expert is the same PX4 chain in both modes.
 """
 
 import atexit
@@ -100,6 +107,53 @@ def ypr_from_quat(q):
             math.atan2(2 * (w * x + y * z), 1 - 2 * (x * x + y * y)))
 
 
+def quat_conj(q):
+    w, x, y, z = q
+    return np.array([w, -x, -y, -z])
+
+
+def quat_mul(a, b):
+    """Hamilton product a ⊗ b of (w, x, y, z) quaternions."""
+    aw, ax, ay, az = a
+    bw, bx, by, bz = b
+    return np.array([aw * bw - ax * bx - ay * by - az * bz,
+                     aw * bx + ax * bw + ay * bz - az * by,
+                     aw * by - ax * bz + ay * bw + az * bx,
+                     aw * bz + ax * by - ay * bx + az * bw])
+
+
+def canonical_quat(q):
+    """q and -q are the same rotation: return the one with w >= 0."""
+    q = np.asarray(q, dtype=float)
+    return -q if q[0] < 0 else q
+
+
+def attitude_error(att, cmd_att):
+    """Body-frame rotation vector [rad] from the attitude att to the commanded cmd_att, i.e. of
+    conj(att) ⊗ cmd_att, along the shorter way round: (roll, pitch, yaw) error for small angles."""
+    q = canonical_quat(quat_mul(quat_conj(att), cmd_att))
+    v = q[1:]
+    s = float(np.linalg.norm(v))
+    if s < 1e-12:
+        return np.zeros(3)
+    return 2.0 * math.atan2(s, q[0]) / s * v
+
+
+COMMAND_MODES = ("rates", "attitude")
+STATE_SIZES = {"rates": 10, "attitude": 15}
+
+
+def state_vector(mode, ang_vel, proper_acc_x, cmd_ang_vel, cmd_att, att, cmd_thrust, airspeed, alpha):
+    """The policy's state x_t (shared with src/simulateC.py, so both build it the same way).
+      rates     gyro(3), proper_acc_x, commanded body rates(3), cmd_thrust, airspeed, alpha             (10)
+      attitude  gyro(3), proper_acc_x, commanded attitude(4), measured attitude(4), cmd_thrust, airspeed,
+                alpha (15); quaternions (w, x, y, z) with w >= 0"""
+    if mode == "attitude":
+        return np.concatenate((ang_vel, [proper_acc_x], canonical_quat(cmd_att), canonical_quat(att),
+                               [cmd_thrust, airspeed, alpha]))
+    return np.concatenate((ang_vel, [proper_acc_x], cmd_ang_vel, [cmd_thrust, airspeed, alpha]))
+
+
 def actuator_message(nominal, action):
     """Policy action [pusher, aileron R, aileron L, elevator, rudder] in [-1, 1] -> trirotor manual command, as
     GeneralCode drives the Strix: pusher thrust in [0, maxThrustPerPropeller] N, which the onboard mixer turns into
@@ -132,6 +186,7 @@ class _Vehicle:
     def __init__(self, cfg, nominal, mixer, att_ctrl, rng, history_len=0):
         sim = cfg["simulation"]
         self.history_len = history_len  # 0: no history (Phase 1)
+        self.command_mode = cfg["observation_space"].get("command_mode", "rates")  # older configs: rates
         self.dt = float(sim["sim_dt"])
         self.dt_us = int(round(self.dt * 1e6))
         self.max_steps = int(round(float(sim["max_t"]) / self.dt))
@@ -289,6 +344,7 @@ class _Vehicle:
         self.ep_return = 0.0
         self.ep_length = 0
         self.ep_rate_sq_error = 0.0
+        self.ep_att_sq_error = 0.0
         self.ep_path_abs = np.zeros(2)  # ∫|e| dt of (cross-track, vertical) from the active reference line
         self.ep_path_sq = np.zeros(2)
 
@@ -396,12 +452,18 @@ class _Vehicle:
         self._push_history()
         self._advance(action)
         error = self.ang_vel - self.cmd_ang_vel
-        rate_cost = (self.rew["roll_vel_coeff"] * error[0] ** 2 + self.rew["pitch_vel_coeff"] * error[1] ** 2
-                     + self.rew["yaw_vel_coeff"] * error[2] ** 2)
+        att_error = attitude_error(self.att, self.cmd_att)  # body frame, rad
+        if self.command_mode == "attitude":
+            tracking_cost = (self.rew["roll_att_coeff"] * att_error[0] ** 2
+                             + self.rew["pitch_att_coeff"] * att_error[1] ** 2
+                             + self.rew["yaw_att_coeff"] * att_error[2] ** 2)
+        else:
+            tracking_cost = (self.rew["roll_vel_coeff"] * error[0] ** 2 + self.rew["pitch_vel_coeff"] * error[1] ** 2
+                             + self.rew["yaw_vel_coeff"] * error[2] ** 2)
         thrust_error = (float(self.tri.motor_force()[0]) - self.cmd_thrust) / self.nominal.mass
         thrust_cost = self.rew["lin_accel_coeff"] * thrust_error ** 2
         oscillation_cost = self.rew["oscillate_coeff"] * float(np.sum((action - self.last_action) ** 2))
-        reward = (rate_cost + thrust_cost + oscillation_cost + self.rew["survive_coeff"]) * self.dt
+        reward = (tracking_cost + thrust_cost + oscillation_cost + self.rew["survive_coeff"]) * self.dt
         self.last_action = np.array(action, dtype=float)
 
         crashed = self._crashed()
@@ -411,6 +473,7 @@ class _Vehicle:
         self.ep_return += reward
         self.ep_length += 1
         self.ep_rate_sq_error += float(np.sum(error ** 2))
+        self.ep_att_sq_error += float(np.sum(att_error ** 2))
         path_error = np.array(self.reference.path_error(self.pos, self.step_index * self.dt))  # cross-track, vertical
         self.ep_path_abs += np.abs(path_error) * self.dt
         self.ep_path_sq += path_error ** 2
@@ -419,6 +482,7 @@ class _Vehicle:
             info["episode"] = {"r": self.ep_return, "l": self.ep_length, "t": 0.0}
             info["crashed"] = crashed
             info["rate_rmse"] = math.sqrt(self.ep_rate_sq_error / max(self.ep_length, 1))
+            info["att_rmse"] = math.sqrt(self.ep_att_sq_error / max(self.ep_length, 1))  # rad
             path_rmse = np.sqrt(self.ep_path_sq / max(self.ep_length, 1))
             info["path_y_iae"], info["path_z_iae"] = float(self.ep_path_abs[0]), float(self.ep_path_abs[1])
             info["path_y_rmse"], info["path_z_rmse"] = float(path_rmse[0]), float(path_rmse[1])
@@ -426,9 +490,8 @@ class _Vehicle:
         return reward, crashed or timed_out, info
 
     def _state(self):
-        return np.array([self.ang_vel[0], self.ang_vel[1], self.ang_vel[2], self.proper_acc_x,
-                         self.cmd_ang_vel[0], self.cmd_ang_vel[1], self.cmd_ang_vel[2], self.cmd_thrust,
-                         self.airspeed, self.alpha])
+        return state_vector(self.command_mode, self.ang_vel, self.proper_acc_x, self.cmd_ang_vel, self.cmd_att,
+                            self.att, self.cmd_thrust, self.airspeed, self.alpha)
 
     def _push_history(self):
         """Store [x_t, a_{t-1}] before the vehicle advances, so the history seen at the next observation
@@ -454,6 +517,13 @@ class TrirotorEnv(VecEnv):
         self.cfg = cfg
         space = cfg["observation_space"]
         self.state_size, self.act_size, self.env_size = space["state_obs_size"], space["act_size"], space["env_obs_size"]
+        self.command_mode = space.get("command_mode", "rates")
+        if self.command_mode not in COMMAND_MODES:
+            raise ValueError("observation_space.command_mode must be one of {}, got '{}'".format(
+                COMMAND_MODES, self.command_mode))
+        if self.state_size != STATE_SIZES[self.command_mode]:
+            raise ValueError("state_obs_size must be {} for command_mode {}".format(
+                STATE_SIZES[self.command_mode], self.command_mode))
         privileged_wind = cfg.get("wind", {}).get("privileged", False)
         expected = len(PARAMETER_NAMES) + (WIND_SIZE if privileged_wind else 0)
         if self.env_size != expected:

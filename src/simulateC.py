@@ -208,6 +208,7 @@ class TrainedPolicy:
             raise ValueError("{} has {} outputs; vehicle {} needs {} (pusher, ailerons R/L, elevator, rudder): "
                              "was it trained on another vehicle?".format(path, space["act_size"], vehicleId,
                                                                          env.ACTION_SIZE))
+        self.command_mode = space.get("command_mode", "rates")  # older configs: rates
         self.step_size = int(space["state_obs_size"]) + int(space["act_size"])  # [x_t, a_{t-1}]
         env_size = int(space["env_obs_size"])
 
@@ -242,6 +243,7 @@ class TrainedPolicy:
         self.mode = "attitude"
         self.cmd_att, self.cmd_thrust = self._limit(attTrim), float(trim.T)
         self.cmd_ang_vel = np.zeros(3)
+        self.att_error = np.zeros(3)  # body-frame attitude error to the setpoint [rad], for the summary
         self.prev_vel = velTrim.copy()
         self.last_action = np.zeros(env.ACTION_SIZE)
         self.queue = collections.deque()
@@ -290,9 +292,10 @@ class TrainedPolicy:
         self.prev_vel = vel
         if self.mode == "attitude":
             self.cmd_ang_vel = self.att_ctrl.desired_angular_velocity(self.cmd_att, att, airspeed, 0.0)
+            self.att_error = env.attitude_error(att, self.cmd_att)
 
-        state = np.concatenate(([ang_vel[0], ang_vel[1], ang_vel[2], proper_acc_x, self.cmd_ang_vel[0],
-                                 self.cmd_ang_vel[1], self.cmd_ang_vel[2], self.cmd_thrust, airspeed, alpha],
+        state = np.concatenate((env.state_vector(self.command_mode, ang_vel, proper_acc_x, self.cmd_ang_vel,
+                                                 self.cmd_att, att, self.cmd_thrust, airspeed, alpha),
                                 self.last_action))
         self.last_action = self._act(state)
 
@@ -362,6 +365,7 @@ def forward_controller(onboard, guidance, policy=None):
     if policy is not None:
         command.deliver = policy.deliver
         command.onboard = policy.step
+        command.policy = policy
     return command
 
 
@@ -374,9 +378,13 @@ variants = collections.OrderedDict([
 selected = [POLICY_STACKS[v][2] for v in args.variants]  # --variants, same names as --policy-stacks
 variants = collections.OrderedDict((name, make) for name, make in variants.items() if name in selected)
 for policy_path in args.policy:
-    label = TrainedPolicy(policy_path).label  # loads once up front, so a bad file fails before any flight
+    loaded = TrainedPolicy(policy_path)  # loads once up front, so a bad file fails before any flight
+    label = loaded.label
     for stack in args.policy_stacks:
         onboard, guidance, stack_label = POLICY_STACKS[stack]
+        if loaded.command_mode == "attitude" and onboard != "px4":
+            parser.error("{} takes attitude commands, so it only flies on the px4-* stacks (not {})".format(
+                policy_path, stack))
         # a fresh policy per variant: its history and command queue start empty
         variants["{} / {}".format(label, stack_label)] = (
             lambda o=onboard, g=guidance, p=policy_path: forward_controller(o, g, TrainedPolicy(p)))
@@ -404,7 +412,8 @@ def run_variant(make_command):
     numSteps = int(endTime / dt)
     h = {k: np.zeros([numSteps, n]) for k, n in [
         ("time", 1), ("pos", 3), ("posErr", 3), ("vel", 3), ("att", 3), ("angVel", 3),
-        ("pusher", 1), ("aileron", 2), ("tail", 2), ("cmdAngVel", 3)]}
+        ("pusher", 1), ("aileron", 2), ("tail", 2), ("cmdAngVel", 3), ("attErr", 3)]}
+    policy = getattr(command, "policy", None)
 
     set_state(tri, trim_position(-warmup_us * 1e-6), velTrim, attTrim, np.zeros(3))
     radioQueue = collections.deque()  # (delivery time [us], radio message)
@@ -460,6 +469,8 @@ def run_variant(make_command):
         h["aileron"][index] = tri.aileron_angles()
         h["tail"][index] = tri.tail_angles()
         h["cmdAngVel"][index] = cmdAngVel
+        if policy is not None:
+            h["attErr"][index] = policy.att_error
         index += 1
     return h
 
@@ -471,6 +482,11 @@ for name, make_command in variants.items():
     print("{:40s} final pos err (x, y, z) {} m, speed {:.2f} m/s, yaw/pitch/roll {} deg".format(
         name, np.round(h["posErr"][-1], 3), np.linalg.norm(h["vel"][-1]),
         np.round(np.degrees(h["att"][-1]), 2)))
+    if np.any(h["attErr"]):
+        # a policy on a px4 stack (stock variants leave attErr at zero): tracking of the offboard attitude
+        # setpoint after release
+        print("{:40s} attitude error RMS (roll, pitch, yaw) {} deg".format(
+            "", np.round(np.degrees(np.sqrt(np.mean(h["attErr"] ** 2, axis=0))), 2)))
 
 #==============================================================================
 # Make the plots (one colour per variant)

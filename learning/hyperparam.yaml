@@ -38,7 +38,8 @@ velocity_change: # one switch per episode from the 15 m/s trim line to a new lin
 
 observation_space:
   history_len: 100
-  state_obs_size: 10
+  command_mode: rates # rates | attitude: what the policy is commanded with (see init_trirotor_env.state_vector)
+  state_obs_size: 10 # 10 for rates, 15 for attitude
   act_size: 5 # pusher, aileron R, aileron L, elevator, rudder (vehicle 130, Strix)
   env_obs_size: 10 
   latent_size: 8
@@ -75,6 +76,12 @@ rewards:
   yaw_vel_coeff: -0.2 # for yaw rate tracking
   pitch_vel_coeff: -0.2 # for pitch rate tracking
   roll_vel_coeff: -0.2 # for roll rate tracking
+  # attitude command mode only: body-frame attitude error [rad], replaces the rate terms above.
+  # Guidance assumes no wind, so in wind the commanded yaw follows the ground track while the aircraft
+  # correctly crabs: lower yaw_att_coeff if that penalises crabbing too much.
+  roll_att_coeff: -1.0
+  pitch_att_coeff: -1.0
+  yaw_att_coeff: -1.0
   lin_accel_coeff: -0.01 # for linear acceleration
   survive_coeff: 10 # reward coeff for survive
   oscillate_coeff : -0.06 # reward coeff for oscillation
