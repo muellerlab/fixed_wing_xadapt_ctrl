@@ -5,7 +5,8 @@ flown by GeneralCode's trirotor logic with singlePusherMotor (GC.Strix, Strix_T)
 onboard rate controller and mixer.
 
 example:
-  offboard TECS guidance (100 Hz)                   -> desired attitude and thrust
+  offboard guidance (100 Hz; simulation.guidance:   -> desired attitude and thrust
+    tecs, solver, or solver_indi = solver + INDI)
   PX4 attitude controller                           -> commanded body rates
   policy                                            -> trirotor manual cmd (pusher thrust, surface angles)
 
@@ -140,6 +141,13 @@ def attitude_error(att, cmd_att):
 
 
 COMMAND_MODES = ("rates", "attitude")
+# simulation.guidance: where the offboard attitude setpoint + thrust comes from
+#   tecs         TECS energy loops + lateral guidance (run_tecs_attitude_setpoint)
+#   solver       position control + flight condition solver (run_attitude_setpoint), plain NDI
+#   solver_indi  as solver, with the solver's INDI residual correction set up and fed as the lab's
+#                TrirotorLoiterFlightControl node does (filter at the offboard rate, prop model from the vehicle
+#                constants, telemetry accelerometer / KF state / thrust from ESC RPM each offboard tick)
+GUIDANCE_MODES = ("tecs", "solver", "solver_indi")
 STATE_SIZES = {"rates": 10, "attitude": 15}
 
 
@@ -193,6 +201,8 @@ class _Vehicle:
         self.warmup_steps = int(round(float(sim["warmup_t"]) / self.dt))
         self.offboard_steps = int(round(float(sim["offboard_dt"]) / self.dt))
         self.offboard_delay = int(round(float(sim["offboard_latency"]) / self.dt))
+        self.guidance_mode = sim.get("guidance", "tecs")  # older configs: tecs
+        self.indi_time_const = float(sim.get("indi_time_const", 0.5))  # [s] the lab's value
         self.com_delay = int(round(float(sim["com_latency"]) / self.dt))
         self.rand = cfg["randomization"]
         self.rew = cfg["rewards"]
@@ -281,6 +291,12 @@ class _Vehicle:
                                  tc.minPitchAngle, tc.maxPitchAngle, tc.minThrust, tc.maxThrust,
                                  tc.throttleTrim, tc.pitchTrim, tc.throttleIntegratorLimit,
                                  tc.pitchIntegratorLimit, tc.loadFactorCompensationGain)
+        if self.guidance_mode == "solver_indi":
+            # as the lab's TrirotorLoiterFlightControl node: filter at the offboard rate, prop model from the
+            # vehicle constants (without set_indi_filter the correction stays zero: plain solver)
+            ctrl.set_indi_filter(self.offboard_steps * self.dt, self.indi_time_const)
+            ctrl.set_propeller_model(c.propellerThrustFromSpeedSqr, c.propellerDiameter,
+                                     c.propAirspeedModel.thrustFalloff1, c.propAirspeedModel.thrustFalloff2)
         return ctrl
 
     def _sample_reference(self):
@@ -332,7 +348,8 @@ class _Vehicle:
         ypr = np.array(ypr_from_quat(self.att_trim)) + ypr_offset
         self.att_init = quat_from_ypr(*ypr)
 
-        self.guidance = self._make_guidance()
+        self.guidance = self._make_guidance()  # new each episode: TECS integrators and the INDI filter start at zero
+        self.last_good_setpoint = (self.att_trim, float(trim.T))  # held if the solver goes degenerate
         self.rate_ctrl = GC.PX4FixedWingAngularVelocityController()
         self.offboard_queue = collections.deque()
         self.action_queue = collections.deque()
@@ -407,12 +424,29 @@ class _Vehicle:
             self.tri.set_kf_attitude(self.att)
             # closest point on the active reference line: no along-track error, as LoiterTrajectory
             des_pos, des_vel = self.reference.closest(self.pos, self.step_index * self.dt)
-            att, thrust = self.guidance.run_tecs_attitude_setpoint(
-                self.pos, self.vel, self.att, des_pos, des_vel, ACC_ZERO, WIND, self.offboard_steps * self.dt)
+            if self.guidance_mode == "tecs":
+                att, thrust = self.guidance.run_tecs_attitude_setpoint(
+                    self.pos, self.vel, self.att, des_pos, des_vel, ACC_ZERO, WIND, self.offboard_steps * self.dt)
+            else:
+                att, thrust = self._run_solver(des_pos, des_vel)
             self.offboard_queue.append((self.step_index + self.offboard_delay, att, float(thrust)))
         while self.offboard_queue and self.offboard_queue[0][0] <= self.step_index:
             _, att, self.cmd_thrust = self.offboard_queue.popleft()
             self.cmd_att = self._limit_attitude(att)
+
+    def _run_solver(self, des_pos, des_vel):
+        """Flight condition solver setpoint (solver / solver_indi), the lab node's sequence: for solver_indi first
+        the INDI update from telemetry (thrust from ESC RPM, onboard low-passed accelerometer, KF velocity and
+        attitude); a degenerate solve holds the last good setpoint, a best effort (no bracket) is flown."""
+        if self.guidance_mode == "solver_indi":
+            tel = self.tri.telemetry()
+            thrust0 = self.guidance.propeller_thrust(tel["omega"], tel["velocity"], tel["attitude"], WIND)
+            self.guidance.update_indi_correction(tel["accel"], tel["velocity"], tel["attitude"], WIND, thrust0)
+        att, thrust, status = self.guidance.run_attitude_setpoint(self.pos, self.vel, des_pos, des_vel, ACC_ZERO, WIND)
+        if status == GC.SolveStatus.DEGENERATE:
+            return self.last_good_setpoint
+        self.last_good_setpoint = (att, float(thrust))
+        return self.last_good_setpoint
 
     def _update_wind(self):
         """Steady wind plus this step's gust, given to the sim as one world-frame wind vector. Gusts are in
@@ -524,6 +558,9 @@ class TrirotorEnv(VecEnv):
         if self.state_size != STATE_SIZES[self.command_mode]:
             raise ValueError("state_obs_size must be {} for command_mode {}".format(
                 STATE_SIZES[self.command_mode], self.command_mode))
+        guidance = cfg["simulation"].get("guidance", "tecs")
+        if guidance not in GUIDANCE_MODES:
+            raise ValueError("simulation.guidance must be one of {}, got '{}'".format(GUIDANCE_MODES, guidance))
         privileged_wind = cfg.get("wind", {}).get("privileged", False)
         expected = len(PARAMETER_NAMES) + (WIND_SIZE if privileged_wind else 0)
         if self.env_size != expected:

@@ -11,6 +11,7 @@
 #include <Eigen/Dense>
 
 #include "Common/DataTypes/RadioTypes.hpp"
+#include "Common/DataTypes/TelemetryPacket.hpp"
 #include "Common/Math/Rotation.hpp"
 #include "Common/Math/Vec3.hpp"
 #include "Common/Time/ManualTimer.hpp"
@@ -208,6 +209,14 @@ PYBIND11_MODULE(GeneralCode, m) {
   };
   auto ixx = inertiaProp(0), iyy = inertiaProp(1), izz = inertiaProp(2);
 
+  // propeller thrust/torque falloff with advance ratio (TrirotorFixedWingController::SetPropellerModel)
+  py::class_<Consts::PropAirspeedModel>(m, "PropAirspeedModel")
+      .def_readonly("thrustFalloff1", &Consts::PropAirspeedModel::thrustFalloff1)
+      .def_readonly("thrustFalloff2", &Consts::PropAirspeedModel::thrustFalloff2)
+      .def_readonly("torqueFalloff1", &Consts::PropAirspeedModel::torqueFalloff1)
+      .def_readonly("torqueFalloff2", &Consts::PropAirspeedModel::torqueFalloff2)
+      .def_readonly("motorBeta", &Consts::PropAirspeedModel::motorBeta);
+
   py::class_<Consts>(m, "QuadcopterConstants")
       .def(py::init([](unsigned vehicleId) {
              return Consts(Consts::GetVehicleTypeFromID(vehicleId));
@@ -254,6 +263,7 @@ PYBIND11_MODULE(GeneralCode, m) {
       .def_readwrite("dz", &Consts::dz)
       .def_readonly("singlePusherMotor", &Consts::singlePusherMotor)
       .def_readwrite("propellerDiameter", &Consts::propellerDiameter)
+      .def_readonly("propAirspeedModel", &Consts::propAirspeedModel)
       .def_readwrite("propellerThrustFromSpeedSqr", &Consts::propellerThrustFromSpeedSqr)
       .def_readwrite("propellerTorqueFromThrust", &Consts::propellerTorqueFromThrust)
       .def_readwrite("motorTimeConst", &Consts::motorTimeConst)
@@ -496,6 +506,29 @@ PYBIND11_MODULE(GeneralCode, m) {
       })
       .def("tail_angles", [](Simulation::Strix const &t) {  // actual (elevator, rudder) [rad]
         return Eigen::Vector2d(t.GetSimTailSurfaceAngle(0), t.GetSimTailSurfaceAngle(1));
+      })
+      // Vehicle telemetry as the lab's offboard code receives it (TrirotorLoiterSimulation: encode, decode,
+      // CallbackTelemetry): accel = onboard low-passed accelerometer (body proper acc), velocity/attitude =
+      // onboard KF, omega = ESC RPM in rad/s (4 entries; Strix fills ESC 0).
+      .def("telemetry", [](Simulation::Strix &t) {
+        TelemetryPacket::esp_trirotor_data_packet_t raw;
+        TelemetryPacket::TrirotorTelemetryPacket tel;
+        t.GetTrirotorTelemetryDataPacket(raw);
+        TelemetryPacket::DecodeTrirotorTelemetryPacket(raw, tel);
+        Rotationd const att = Rotationd(Rotationf::FromVectorPartOfQuaternion(
+            Vec3f(tel.attitude[0], tel.attitude[1], tel.attitude[2])));
+        py::dict d;
+        d["accel"] = Eigen::Vector3d(tel.accel[0], tel.accel[1], tel.accel[2]);
+        d["gyro"] = Eigen::Vector3d(tel.gyro[0], tel.gyro[1], tel.gyro[2]);
+        d["position"] = Eigen::Vector3d(tel.position[0], tel.position[1], tel.position[2]);
+        d["velocity"] = Eigen::Vector3d(tel.velocity[0], tel.velocity[1], tel.velocity[2]);
+        d["attitude"] = Q(att);
+        Eigen::Vector4d omega;
+        for (int i = 0; i < 4; i++) {
+          omega[i] = tel.esc_rpm[i] * 2.0 * M_PI / 60.0;
+        }
+        d["omega"] = omega;
+        return d;
       });
 
   // ---------------------------------------------------------------- turbulence
@@ -607,6 +640,29 @@ PYBIND11_MODULE(GeneralCode, m) {
            py::arg("throttle_integrator_limit"), py::arg("pitch_integrator_limit"),
            py::arg("load_factor_compensation_gain"))
       .def("reset_tecs", &Offboard::TrirotorFixedWingController::ResetTecs)
+      // INDI residual correction for the flight condition solver (run_attitude_setpoint, run). Not calling
+      // set_indi_filter leaves the constructor's SetIndiFilter(0, 1): the correction stays zero (plain NDI).
+      .def("set_indi_filter", &Offboard::TrirotorFixedWingController::SetIndiFilter,
+           py::arg("sampling_period"), py::arg("time_const"))
+      .def("set_propeller_model", &Offboard::TrirotorFixedWingController::SetPropellerModel,
+           py::arg("thrust_from_speed_sqr"), py::arg("diameter"), py::arg("thrust_falloff1"),
+           py::arg("thrust_falloff2"))
+      // thrust [N] from motor speeds [rad/s] (4 entries), with the advance-ratio falloff
+      .def("propeller_thrust",
+           [](Offboard::TrirotorFixedWingController const &c, Eigen::Vector4d const &omega,
+              Eigen::Vector3d const &vel, Eigen::Vector4d const &att, Eigen::Vector3d const &groundWind) {
+             double const omega0[4] = {omega[0], omega[1], omega[2], omega[3]};
+             return c.GetPropellerThrust(omega0, V(vel), Q(att), V(groundWind));
+           },
+           py::arg("omega"), py::arg("vel"), py::arg("att"), py::arg("ground_wind"))
+      .def("update_indi_correction",
+           [](Offboard::TrirotorFixedWingController const &c, Eigen::Vector3d const &accMeas_b,
+              Eigen::Vector3d const &vel, Eigen::Vector4d const &att, Eigen::Vector3d const &groundWind,
+              double thrust) { c.UpdateIndiCorrection(V(accMeas_b), V(vel), Q(att), V(groundWind), thrust); },
+           py::arg("acc_meas_b"), py::arg("vel"), py::arg("att"), py::arg("ground_wind"), py::arg("thrust"))
+      // filtered residual [m/s^2] in the wind frame: (along airspeed, lateral, lift direction)
+      .def("indi_correction",
+           [](Offboard::TrirotorFixedWingController const &c) { return E(c.GetIndiCorrection()); })
       // TECS (energy loops for thrust/pitch + lateral guidance for bank) + offboard attitude loop:
       // returns (cmd_ang_vel, cmd_forward_thrust). Steady cruise only, not the VTOL transition.
       .def("run_tecs",

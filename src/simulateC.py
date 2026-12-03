@@ -9,6 +9,11 @@ level-flight trim, and the results are overlaid.
                        (onboard PX4 attitude + rate controllers -> surfaces, pusher)
       rates / TECS     .run_tecs                                    -> trirotorForwardWingCmd
       px4 / TECS       .run_tecs_attitude_setpoint                  -> trirotorAttitudeCmd
+      px4 / solver+INDI  as px4 / solver, with the solver's INDI residual correction set up and fed as the lab's
+                       TrirotorLoiterFlightControl node does: SetIndiFilter(1/100 Hz, --indi-tau, default 0.5 s),
+                       SetPropellerModel from the vehicle constants, and each offboard tick
+                       UpdateIndiCorrection(telemetry accel, KF vel/att, wind 0, thrust from ESC RPM)
+                       before RunAttitudeSetpoint
 
   --policy PATH [PATH ...] [--policy-stacks px4-tecs ... | all]   trained policies in place of the onboard
       rate controller + mixer, built like learning/env/init_trirotor_env.py:
@@ -24,6 +29,13 @@ level-flight trim, and the results are overlaid.
 
   --velocity-change T VX VY VZ ;
       at T s after release, track a new straight line at velocity V, starting from the planned switch point
+
+  off-nominal vehicle (the offboard controllers keep their model unless --ctrl-model matched):
+      --wind VX VY VZ        steady wind in the sim; the controllers are given no wind, as in the lab code
+      --mass-scale S         simulated mass x S, controllers keep the nominal mass
+      --bank-row N           simulated aero coefficients from row N of learning/env/aero_banks/strix.npz, flown at
+                             that row's trim airspeed
+      --ctrl-model M         with --bank-row: matched (default, controllers get the row's coefficients) or nominal
 """
 from __future__ import print_function, division
 
@@ -47,6 +59,7 @@ try:
 except ImportError as e:
     sys.exit("Could not import the compiled GeneralCode module ({}). Run `make sim` first.".format(e))
 from learning.env.reference import StraightReference
+from learning.env.aero_bank import AeroBank
 
 #==============================================================================
 #CLI FLAGS
@@ -59,6 +72,7 @@ POLICY_STACKS = collections.OrderedDict([  # name -> (onboard, guidance, label)
     ("px4-solver", ("px4", "solver", "px4 / solver")),
     ("rates-tecs", ("rates", "tecs", "rates / TECS")),
     ("px4-tecs", ("px4", "tecs", "px4 / TECS")),
+    ("px4-solver-indi", ("px4", "solver-indi", "px4 / solver+INDI")),
 ])
 parser.add_argument("--policy", nargs="+", default=[],
                     help="trained policies to fly in place of the onboard rate controller + mixer: Phase 1 "
@@ -71,6 +85,16 @@ parser.add_argument("--variants", nargs="+", choices=list(POLICY_STACKS) + ["all
 parser.add_argument("--velocity-change", nargs=4, type=float, metavar=("T", "VX", "VY", "VZ"),
                     help="at T s after release, switch the reference to velocity (VX, VY, VZ) [m/s], "
                          "a new straight line from the planned switch point")
+parser.add_argument("--indi-tau", type=float, default=0.5,
+                    help="INDI residual low-pass time constant [s] (px4-solver-indi; default 0.5, the lab's value)")
+parser.add_argument("--wind", nargs=3, type=float, default=[0.0, 0.0, 0.0], metavar=("VX", "VY", "VZ"),
+                    help="steady world-frame wind in the sim [m/s]; the controllers are given no wind (as the lab code)")
+parser.add_argument("--mass-scale", type=float, default=1.0,
+                    help="simulated mass x this; the controllers keep the nominal mass")
+parser.add_argument("--bank-row", type=int,
+                    help="fly the aero coefficients of this row of learning/env/aero_banks/strix.npz, at its trim airspeed")
+parser.add_argument("--ctrl-model", choices=["matched", "nominal"], default="matched",
+                    help="with --bank-row: the controllers' aero model is the row's (matched) or the nominal one")
 args = parser.parse_args()
 if "all" in args.policy_stacks:
     args.policy_stacks = list(POLICY_STACKS)
@@ -109,46 +133,74 @@ warmup_us = 2000000        # held on the trim state while the actuators settle
 # Vehicle (GeneralCode constants; fields of `consts` can be randomized here)
 #==============================================================================
 vehicleId = 130  # Strix Stratosurfer (QC_TYPE_STRATOSURFER), as learning/env/init_trirotor_env.py
-consts = GeneralCode.QuadcopterConstants(vehicleId)
+consts = GeneralCode.QuadcopterConstants(vehicleId)  # nominal: what the offboard controllers are built from
+
+# the simulated vehicle: nominal unless --mass-scale / --bank-row
+simConsts = consts.copy()
+simConsts.mass = consts.mass * args.mass_scale
+ctrlConsts = consts.copy()  # aero coefficients of the offboard controllers' model (mass stays nominal)
+bank = None
+if args.bank_row is not None:
+    bank = AeroBank()
+    if not 0 <= args.bank_row < len(bank):
+        parser.error("--bank-row must be in [0, {})".format(len(bank)))
+    bank.apply_row(simConsts.simAeroCoeffs, args.bank_row)
+    if args.ctrl_model == "matched":
+        bank.apply_row(ctrlConsts.aeroCoeffs, args.bank_row)
+wind = np.array(args.wind)
 
 aeroOffset = np.array([consts.aeroRefPointToComOffset_x,
                        consts.aeroRefPointToComOffset_y,
                        consts.aeroRefPointToComOffset_z])
 # offboard controllers use aeroCoeffs, the simulated plant uses simAeroCoeffs (as in the reference sim)
 ctrlAeroModel = GeneralCode.LinearAerodynamicModel(consts.mass, GeneralCode.AIR_DENSITY,
-                                                   consts.wingParams, consts.aeroCoeffs, aeroOffset)
-simAeroModel = GeneralCode.LinearAerodynamicModel(consts.mass, GeneralCode.AIR_DENSITY,
-                                                  consts.wingParams, consts.simAeroCoeffs, aeroOffset)
+                                                   consts.wingParams, ctrlConsts.aeroCoeffs, aeroOffset)
+simAeroModel = GeneralCode.LinearAerodynamicModel(simConsts.mass, GeneralCode.AIR_DENSITY,
+                                                  consts.wingParams, simConsts.simAeroCoeffs, aeroOffset)
 
 cmdFlags = GeneralCode.FLAG_DISABLE_ONBOARD_STATE_SAFETY_CHECKS
-groundWind = np.zeros(3)
+groundWind = np.zeros(3)  # the wind the offboard controllers are given (the lab code passes zero without a pitot)
+
+conditions = []
+if np.any(wind):
+    conditions.append("wind {} m/s".format(np.round(wind, 2).tolist()))
+if args.mass_scale != 1.0:
+    conditions.append("mass x{:g}".format(args.mass_scale))
+if bank is not None:
+    conditions.append("bank row {} ({}), controllers {}".format(args.bank_row, bank.describe(args.bank_row),
+                                                                args.ctrl_model))
+conditionLabel = "; ".join(conditions) if conditions else "nominal vehicle, still air"
+print("Conditions:", conditionLabel)
 
 
 def make_vehicle():
-    """GeneralCode's Strix sim, set up as the training env builds it (nominal constants)."""
+    """GeneralCode's Strix sim, set up as the training env builds it (simConsts: nominal unless off-nominal flags)."""
     timer = GeneralCode.ManualTimer()
     strix = GeneralCode.Strix(
-        timer, consts.mass, np.array([consts.inertia_xx, consts.inertia_yy, consts.inertia_zz]),
+        timer, simConsts.mass, np.array([consts.inertia_xx, consts.inertia_yy, consts.inertia_zz]),
         motor_position=np.array([-consts.dy2, 0.0, consts.dz]),  # dy2 behind the CG, dz above it
         motor_min_speed=0.0, motor_max_speed=consts.motorMaxSpeed,
         prop_thrust_from_speed_sqr=consts.propellerThrustFromSpeedSqr,
         prop_torque_from_speed_sqr=consts.propellerTorqueFromThrust * consts.propellerThrustFromSpeedSqr,
         motor_time_const=consts.motorTimeConst, motor_inertia=consts.motorInertia,
         aero_model=simAeroModel, vehicle_id=vehicleId, onboard_logic_period=dt)
+    if np.any(wind):
+        strix.set_wind(wind)
     return timer, strix
 
 
 #==============================================================================
 # Trim state and initial condition
 #==============================================================================
-airspeed = 15.0   # [m/s] (no wind: equal to ground speed)
+airspeed = 15.0 if bank is None else bank.airspeed(args.bank_row)  # [m/s] trim speed along the reference
 altitude = 100.0  # [m] as the training env (learning/env/init_trirotor_env.py START_ALTITUDE)
-velTrim = np.array([airspeed, 0.0, 0.0])  # heading +x
+velTrim = np.array([airspeed, 0.0, 0.0])  # ground velocity, heading +x
 pos0 = np.array([0.0, 0.0, altitude])
-# level flight: required proper acceleration = gravity only
-trim = GeneralCode.CoordinatedFlightConditionSolver(ctrlAeroModel).solve(velTrim, np.array([0.0, 0.0, 9.81]))
+# level flight of the simulated vehicle (as the training env): required proper acceleration = gravity only, at
+# the air velocity that gives velTrim over the ground
+trim = GeneralCode.CoordinatedFlightConditionSolver(simAeroModel).solve(velTrim - wind, np.array([0.0, 0.0, 9.81]))
 attTrim = trim.att
-print("Trim at {} m/s: yaw/pitch/roll {} deg, alpha {:.2f} deg, thrust {:.3f}, status {}".format(
+print("Trim at {:.2f} m/s: yaw/pitch/roll {} deg, alpha {:.2f} deg, thrust {:.3f}, status {}".format(
     airspeed, np.round(np.degrees(ypr_from_quat(attTrim)), 2), np.degrees(trim.alpha), trim.T,
     trim.status.name))
 
@@ -183,8 +235,8 @@ class TrainedPolicy:
     learning/env/init_trirotor_env.py feeds it: commanded body rates -> policy -> manual command, every step.
 
     Phase 1 (.pth, PartitionedPolicy): normalised [x_t, a_{t-1}, e]. e is the privileged parameter vector
-        (fractional deviations of mass, inertia, prop, motor from nominal, then wind / max_speed if privileged);
-        simulateC flies the nominal vehicle in still air, so e = 0.
+        (fractional deviations of mass, inertia, prop, motor from nominal, then wind / max_speed if privileged):
+        zero for the nominal vehicle in still air, set from --mass-scale and --wind otherwise.
     Phase 2 (.pt, TorchScript DeployPolicy): normalised [x_t, a_{t-1} | x_k, a_{k-1} for k = t-H ... t-1],
         history oldest first, each step normalised with the RMS of [x_t, a_{t-1}] (as TrirotorEnv)."""
 
@@ -228,7 +280,14 @@ class TrainedPolicy:
             if self.policy.observation_space.shape[0] != self.step_size + env_size:
                 raise ValueError("config.yaml observation size {} does not match the policy's {}".format(
                     self.step_size + env_size, self.policy.observation_space.shape[0]))
-            self.parameters = np.zeros(env_size)  # nominal vehicle, no wind
+            # e as the env builds it: fractional deviations from nominal (only the mass can differ here), then
+            # the steady wind / max_speed if the run gave the teacher the wind
+            self.parameters = np.zeros(env_size)
+            self.parameters[env.PARAMETER_NAMES.index("mass")] = args.mass_scale - 1.0
+            wind_cfg = cfg.get("wind", {})
+            if wind_cfg.get("privileged", False):
+                scale = float(wind_cfg.get("max_speed", 0.0)) or 1.0
+                self.parameters[len(env.PARAMETER_NAMES):len(env.PARAMETER_NAMES) + 3] = wind / scale
         else:
             self.policy = torch.jit.load(path, map_location="cpu").eval()
             self.history_len = int(space["history_len"])
@@ -285,7 +344,7 @@ class TrainedPolicy:
         """One onboard step: observation (training order) -> action -> manual command. Returns the commanded rates."""
         env = self.env
         att, vel, ang_vel = tri.attitude(), tri.velocity(), tri.angular_velocity()
-        airspeed_b = env.rotate_to_body(att, vel)
+        airspeed_b = env.rotate_to_body(att, vel - wind)  # true airspeed, as the env observes it
         airspeed = float(np.linalg.norm(airspeed_b))
         alpha = np.arctan2(-airspeed_b[2], airspeed_b[0])
         proper_acc_x = env.rotate_to_body(att, (vel - self.prev_vel) / dt + env.PROPER_ACC_LEVEL)[0]
@@ -327,6 +386,13 @@ def forward_controller(onboard, guidance, policy=None):
                              tc.pitchIntegratorLimit, tc.loadFactorCompensationGain)
     period = offboardPeriod_us * 1e-6
     lastGood = [attTrim, trim.T]  # attitude setpoint held if the solver goes degenerate
+    indi = guidance == "solver-indi"
+    if indi:
+        # as the lab's TrirotorLoiterFlightControl node (ExampleVehicleStateMachine): filter at the offboard
+        # rate, prop model from the vehicle constants
+        ctrl.set_indi_filter(period, args.indi_tau)
+        ctrl.set_propeller_model(consts.propellerThrustFromSpeedSqr, consts.propellerDiameter,
+                                 consts.propAirspeedModel.thrustFalloff1, consts.propAirspeedModel.thrustFalloff2)
 
     # with a trained policy onboard, the offboard output goes to it as a plain payload instead of a radio command
     def attitude_message(thrust, desAtt):
@@ -350,6 +416,12 @@ def forward_controller(onboard, guidance, policy=None):
             angVel, thrust = ctrl.run_tecs(pos, vel, att, desPos, desVel, desAcc, groundWind, period)
             return angVel, rates_message(thrust, angVel)
         if onboard == "px4":
+            if indi:
+                # the lab node's sequence: thrust from the ESC RPM, then the residual from the telemetry
+                # accelerometer and KF velocity/attitude, then the solver
+                tel = tri.telemetry()
+                T0 = ctrl.propeller_thrust(tel["omega"], tel["velocity"], tel["attitude"], groundWind)
+                ctrl.update_indi_correction(tel["accel"], tel["velocity"], tel["attitude"], groundWind, T0)
             # like the lab's TrirotorLoiterFlightControl node: hold the last good setpoint if the solver
             # is degenerate, fly the best effort if it can't bracket a solution
             desAtt, thrust, status = ctrl.run_attitude_setpoint(pos, vel, desPos, desVel, desAcc,
@@ -366,6 +438,8 @@ def forward_controller(onboard, guidance, policy=None):
         command.deliver = policy.deliver
         command.onboard = policy.step
         command.policy = policy
+    if indi:
+        command.indi_correction = ctrl.indi_correction
     return command
 
 
@@ -374,6 +448,7 @@ variants = collections.OrderedDict([
     ("px4 / solver", lambda: forward_controller("px4", "solver")),
     ("rates / TECS", lambda: forward_controller("rates", "tecs")),
     ("px4 / TECS", lambda: forward_controller("px4", "tecs")),
+    ("px4 / solver+INDI", lambda: forward_controller("px4", "solver-indi")),
 ])
 selected = [POLICY_STACKS[v][2] for v in args.variants]  # --variants, same names as --policy-stacks
 variants = collections.OrderedDict((name, make) for name, make in variants.items() if name in selected)
@@ -412,8 +487,10 @@ def run_variant(make_command):
     numSteps = int(endTime / dt)
     h = {k: np.zeros([numSteps, n]) for k, n in [
         ("time", 1), ("pos", 3), ("posErr", 3), ("vel", 3), ("att", 3), ("angVel", 3),
-        ("pusher", 1), ("aileron", 2), ("tail", 2), ("cmdAngVel", 3), ("attErr", 3)]}
+        ("pusher", 1), ("aileron", 2), ("tail", 2), ("cmdAngVel", 3), ("attErr", 3),
+        ("pathErr", 2), ("speedErr", 1), ("indi", 3)]}
     policy = getattr(command, "policy", None)
+    indi_correction = getattr(command, "indi_correction", None)
 
     set_state(tri, trim_position(-warmup_us * 1e-6), velTrim, attTrim, np.zeros(3))
     radioQueue = collections.deque()  # (delivery time [us], radio message)
@@ -471,6 +548,11 @@ def run_variant(make_command):
         h["cmdAngVel"][index] = cmdAngVel
         if policy is not None:
             h["attErr"][index] = policy.att_error
+        # path following against the active reference line, and ground speed against its speed
+        h["pathErr"][index] = reference.path_error(tri.position(), t_rel)
+        h["speedErr"][index] = np.linalg.norm(tri.velocity()) - np.linalg.norm(reference.segment(t_rel)[2])
+        if indi_correction is not None:
+            h["indi"][index] = indi_correction()
         index += 1
     return h
 
@@ -482,6 +564,11 @@ for name, make_command in variants.items():
     print("{:40s} final pos err (x, y, z) {} m, speed {:.2f} m/s, yaw/pitch/roll {} deg".format(
         name, np.round(h["posErr"][-1], 3), np.linalg.norm(h["vel"][-1]),
         np.round(np.degrees(h["att"][-1]), 2)))
+    print("{:40s} path error RMS (cross-track, vertical) {} m, speed error RMS {:.3f} m/s".format(
+        "", np.round(np.sqrt(np.mean(h["pathErr"] ** 2, axis=0)), 3), float(np.sqrt(np.mean(h["speedErr"] ** 2)))))
+    if np.any(h["indi"]):
+        print("{:40s} INDI correction RMS (along airspeed, lateral, lift) {} m/s^2, final {}".format(
+            "", np.round(np.sqrt(np.mean(h["indi"] ** 2, axis=0)), 3), np.round(h["indi"][-1], 3)))
     if np.any(h["attErr"]):
         # a policy on a px4 stack (stock variants leave attErr at zero): tracking of the offboard attitude
         # setpoint after release
@@ -519,7 +606,7 @@ if args.velocity_change is not None:
                 (0, 6): yprTrim[0] * deg + np.degrees(np.arctan2(velRef[:, 1], velRef[:, 0]))}
 
 fig, ax = plt.subplots(7, 2, sharex=True, figsize=(13, 14))
-fig.suptitle("simulateC: vehicle {} (Strix), controller variants".format(vehicleId))
+fig.suptitle("simulateC: vehicle {} (Strix), controller variants ({})".format(vehicleId, conditionLabel))
 for col, row, label, f in panels:
     a = ax[row, col]
     for i, (name, h) in enumerate(results.items()):

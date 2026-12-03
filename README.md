@@ -70,8 +70,43 @@ Build the module (inside the `xadap` env), then run:
 sudo apt install cmake g++ libeigen3-dev   
 pip install pybind11 cmake                 
 make sim                                   # builds trirotor_sim/build/GeneralCode*.so
-python src/simulateC.py                    # vehicle 130 (Strix), forward flight at 15 m/s trim, all 4 controller variants
+python src/simulateC.py                    # vehicle 130 (Strix), forward flight at 15 m/s trim, all controller variants
 ```
+
+The variants are the offboard guidance (TECS, flight condition solver, or solver with INDI correction) paired with the onboard controller (rates or PX4 attitude):
+
+| `--variants` name | Offboard | Onboard |
+|---|---|---|
+| `rates-solver` | position control + flight condition solver + offboard attitude loop | rate controller + mixer |
+| `px4-solver` | position control + flight condition solver (plain NDI) | PX4 attitude + rate controllers |
+| `rates-tecs` | TECS + offboard attitude loop | rate controller + mixer |
+| `px4-tecs` | TECS | PX4 attitude + rate controllers |
+| `px4-solver-indi` | as `px4-solver`, plus the solver's INDI residual correction | PX4 attitude + rate controllers |
+
+**INDI setup.** `px4-solver-indi` is set up and fed exactly as the lab's `TrirotorLoiterFlightControl` node and `TrirotorLoiterSimulator` do it:
+- `SetIndiFilter(1/100 Hz, 0.5 s)`; `--indi-tau` changes the time constant.
+- `SetPropellerModel` from the vehicle constants.
+- Each 100 Hz tick: thrust from the ESC RPM, then `UpdateIndiCorrection` with the telemetry accelerometer and the KF velocity and attitude, then `RunAttitudeSetpoint`.
+
+The controllers are given zero wind, as in the lab code.
+
+**Off-nominal flags.** These fly a vehicle that differs from the controllers' model:
+
+| Flag | Effect |
+|---|---|
+| `--wind VX VY VZ` | steady wind in the sim; the controllers aren't told |
+| `--mass-scale S` | simulated mass × S; the controllers keep the nominal mass |
+| `--bank-row N` | aero coefficients from row N of `learning/env/aero_banks/strix.npz`, flown at that row's trim airspeed |
+| `--ctrl-model matched \| nominal` | with `--bank-row`: the controllers get the row's coefficients (default) or the nominal ones |
+
+```bash
+python src/simulateC.py --variants px4-tecs px4-solver px4-solver-indi --mass-scale 1.2
+python src/simulateC.py --variants px4-tecs px4-solver px4-solver-indi --bank-row 776 --ctrl-model nominal --velocity-change 1.5 15 5 3
+```
+
+Each variant prints:
+- path error RMS (cross-track, vertical) and speed error RMS
+- for INDI variants, the INDI correction (along airspeed, lateral, lift direction)
 
 `make sim_clean` removes the build. Rerun `make sim` after changing anything in `trirotor_sim/` or the submodule.
 
@@ -154,7 +189,7 @@ W&B group: `phase2`.
 
 | Section | What it controls |
 |---|---|
-| `simulation` | `num_envs`, episode length `max_t`, `sim_dt`, latencies |
+| `simulation` | `num_envs`, episode length `max_t`, `sim_dt`, latencies, offboard `guidance` (`tecs` default, `solver`, `solver_indi` = solver + INDI correction as the lab code sets it up) and its `indi_time_const` (0.5 s, the lab's value) |
 | `randomization` | per-episode ± ranges on mass, inertias, thrust/torque coefficients, motor time constant |
 | `wind`, `turbulence` | steady wind (and whether the teacher gets it as privileged info), Dryden gusts |
 | `velocity_change` | one switch per episode, at a uniform time in `switch_t`, from the 15 m/s trim line to a new line at `[15, vy, vz]` m/s, with `vy`, `vz` uniform within ± `lateral_max`, `vertical_max` (episodes start at 100 m) |
@@ -177,7 +212,10 @@ Quaternions are `(w, x, y, z)`, as in GeneralCode, with w ≥ 0. Both modes log 
 
 ### Checking a trained policy
 
-`--policy` takes Phase 1 teachers (`.pth`) and Phase 2 students (`.pt`), one or several. The run folder's `RMS/` and `config.yaml` are loaded with each one. simulateC flies the nominal vehicle in still air, so a teacher sees `e = 0`, and a student builds its history online.
+`--policy` takes Phase 1 teachers (`.pth`) and Phase 2 students (`.pt`), one or several. The run folder's `RMS/` and `config.yaml` are loaded with each one.
+- **Teacher:** sees `e = 0` for the nominal vehicle in still air. With `--mass-scale` or `--wind`, its `e` holds the mass fraction and the scaled wind.
+- **Student:** builds its history online.
+- **Guidance:** `--policy-stacks` chooses the guidance the policies fly under, `px4-solver-indi` included.
 
 ```bash
 python src/simulateC.py --policy learning/saved/PPO_<n>/Policy/iter_<i>.pth       # Phase 1 + stock variants

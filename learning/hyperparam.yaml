@@ -8,6 +8,8 @@ simulation:
   com_latency: 5.0e-3 # simulated communication latency, policy to actuators (s)
   offboard_dt: 0.01 # offboard guidance period (s)
   offboard_latency: 0.03 # offboard guidance to vehicle latency (s)
+  guidance: tecs # offboard attitude setpoint + thrust: tecs | solver | solver_indi (solver + INDI correction)
+  indi_time_const: 0.5 # [s] INDI residual low-pass time constant (solver_indi; the lab's value)
 
 randomization: # uniform, +/- fraction of nominal, resampled every episode
   enabled: true
