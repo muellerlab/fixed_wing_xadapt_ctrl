@@ -8,7 +8,7 @@ simulation:
   com_latency: 5.0e-3 # simulated communication latency, policy to actuators (s)
   offboard_dt: 0.01 # offboard guidance period (s)
   offboard_latency: 0.03 # offboard guidance to vehicle latency (s)
-  guidance: tecs # offboard attitude setpoint + thrust: tecs | solver | solver_indi (solver + INDI correction)
+  guidance: solver_indi # offboard attitude setpoint + thrust: tecs | solver | solver_indi (solver + INDI correction); randomization.aero needs solver or solver_indi
   indi_time_const: 0.5 # [s] INDI residual low-pass time constant (solver_indi; the lab's value)
 
 randomization: # uniform, +/- fraction of nominal, resampled every episode
@@ -20,6 +20,9 @@ randomization: # uniform, +/- fraction of nominal, resampled every episode
   propellerThrustFromSpeedSqr: 0.15
   propellerTorqueFromThrust: 0.15
   motorTimeConst: 0.30
+  aero: # one row of the AVL aero bank per episode, given to the simulator and the guidance model alike; its trim airspeed is the episode's trim speed
+    enabled: true
+    bank: aero_banks/strix.npz # relative to learning/env/ (AVLAnalysisTools/dr_batch.py env_bank_config.toml)
 
 wind: # steady wind in the world frame
   enabled: true
@@ -32,7 +35,7 @@ turbulence: # Dryden gusts (linear only), own random sequence per vehicle and ep
   intensities: [light] # light | moderate | severe
   burn_in_t: 20.0 # [s] gust filters run before each episode so the gusts start at steady state
 
-velocity_change: # one switch per episode from the 15 m/s trim line to a new line at [15, vy, vz] m/s (ground)
+velocity_change: # one switch per episode from the trim line at V (15 m/s, or the aero row's trim speed) to a new line at [V, vy, vz] m/s (ground)
   enabled: true
   switch_t: [1.0, 2.0] # [s] after release, uniform: leaves >= 3 s of the max_t episode on the new line
   lateral_max: 5.0 # [m/s] vy uniform in [-lateral_max, lateral_max] (~18 deg heading change at the bound)
@@ -43,7 +46,7 @@ observation_space:
   command_mode: rates # rates | attitude: what the policy is commanded with (see init_trirotor_env.state_vector)
   state_obs_size: 10 # 10 for rates, 15 for attitude
   act_size: 5 # pusher, aileron R, aileron L, elevator, rudder (vehicle 130, Strix)
-  env_obs_size: 10 
+  env_obs_size: 41 # e: 7 physical parameters + 31 aero coefficients (with randomization.aero) + 3 wind (wind.privileged), raw
   latent_size: 8
 
 policy: # Phase 1 network 

@@ -234,9 +234,10 @@ class TrainedPolicy:
     """A trained policy (learning/) in place of the onboard rate controller and mixer, fed exactly as
     learning/env/init_trirotor_env.py feeds it: commanded body rates -> policy -> manual command, every step.
 
-    Phase 1 (.pth, PartitionedPolicy): normalised [x_t, a_{t-1}, e]. e is the privileged parameter vector
-        (fractional deviations of mass, inertia, prop, motor from nominal, then wind / max_speed if privileged):
-        zero for the nominal vehicle in still air, set from --mass-scale and --wind otherwise.
+    Phase 1 (.pth, PartitionedPolicy): normalised [x_t, a_{t-1}, e]. e is the privileged parameter vector of the
+        flown vehicle (--mass-scale, --bank-row, --wind), built as the run's env builds it: randomization.aero runs
+        raw (mass, inertia, prop, motor values, the aero coefficients, wind [m/s]); older runs as fractional
+        deviations from nominal, then wind / max_speed.
     Phase 2 (.pt, TorchScript DeployPolicy): normalised [x_t, a_{t-1} | x_k, a_{k-1} for k = t-H ... t-1],
         history oldest first, each step normalised with the RMS of [x_t, a_{t-1}] (as TrirotorEnv)."""
 
@@ -280,14 +281,28 @@ class TrainedPolicy:
             if self.policy.observation_space.shape[0] != self.step_size + env_size:
                 raise ValueError("config.yaml observation size {} does not match the policy's {}".format(
                     self.step_size + env_size, self.policy.observation_space.shape[0]))
-            # e as the env builds it: fractional deviations from nominal (only the mass can differ here), then
-            # the steady wind / max_speed if the run gave the teacher the wind
-            self.parameters = np.zeros(env_size)
-            self.parameters[env.PARAMETER_NAMES.index("mass")] = args.mass_scale - 1.0
+            # e for the flown vehicle, as that run's env builds it
             wind_cfg = cfg.get("wind", {})
-            if wind_cfg.get("privileged", False):
-                scale = float(wind_cfg.get("max_speed", 0.0)) or 1.0
-                self.parameters[len(env.PARAMETER_NAMES):len(env.PARAMETER_NAMES) + 3] = wind / scale
+            bank_cfg = env.load_aero_bank(cfg)
+            if bank_cfg is not None:
+                # randomization.aero runs: raw physical parameters, the flown aero coefficients (the bank's
+                # varying columns), then the steady wind [m/s] if privileged
+                parts = [np.array([float(getattr(simConsts, n)) for n in env.PARAMETER_NAMES]),
+                         bank_cfg.varying_values(simConsts.simAeroCoeffs)]
+                if wind_cfg.get("privileged", False):
+                    parts.append(wind)
+                self.parameters = np.concatenate(parts)
+            else:
+                # older runs: fractional deviations from nominal (only the mass can differ here), then the steady
+                # wind / max_speed if privileged
+                self.parameters = np.zeros(env_size)
+                self.parameters[env.PARAMETER_NAMES.index("mass")] = args.mass_scale - 1.0
+                if wind_cfg.get("privileged", False):
+                    scale = float(wind_cfg.get("max_speed", 0.0)) or 1.0
+                    self.parameters[len(env.PARAMETER_NAMES):len(env.PARAMETER_NAMES) + 3] = wind / scale
+            if self.parameters.shape[0] != env_size:
+                raise ValueError("built e has {} entries, config.yaml's env_obs_size is {}".format(
+                    self.parameters.shape[0], env_size))
         else:
             self.policy = torch.jit.load(path, map_location="cpu").eval()
             self.history_len = int(space["history_len"])

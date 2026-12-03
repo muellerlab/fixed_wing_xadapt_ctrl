@@ -20,6 +20,14 @@ observation_space.command_mode chooses what the policy is commanded with (see st
   attitude         the policy sees the offboard attitude setpoint and the measured attitude and is rewarded for
                    attitude tracking: it replaces the attitude controller, rate controller and mixer
 The expert is the same PX4 chain in both modes.
+
+Privileged parameters e (the teacher's env encoder input):
+  randomization.aero configs  raw values, z-scored only by the running observation mean/std: the sampled
+                              PARAMETER_NAMES values, the episode's aero bank row (the bank's varying coefficients,
+                              learning/env/aero_bank.py), then the steady wind [m/s] if wind.privileged. The row is
+                              given to the simulator and to the guidance model (with the sampled mass and prop
+                              constant), and its trim airspeed is the episode's trim speed.
+  older configs               fractional deviations of PARAMETER_NAMES from nominal, then wind / max_speed.
 """
 
 import atexit
@@ -40,6 +48,7 @@ REPO_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 sys.path.insert(0, os.path.join(REPO_DIR, "trirotor_sim", "build"))
 import GeneralCode as GC  # noqa: E402
 from learning.env.reference import StraightReference  # noqa: E402
+from learning.env.aero_bank import AeroBank  # noqa: E402
 
 VEHICLE_ID = 130  # Strix Stratosurfer (QC_TYPE_STRATOSURFER)
 TRIM_SPEED = 15.0  # [m/s]
@@ -50,7 +59,7 @@ COMMAND_FLAGS = GC.FLAG_DISABLE_ONBOARD_STATE_SAFETY_CHECKS
 PARAMETER_NAMES = ("mass", "inertia_xx", "inertia_yy", "inertia_zz", "propellerThrustFromSpeedSqr",
                    "propellerTorqueFromThrust", "motorTimeConst") #intrinsic parameters fed to the latent encoder***
 
-VEL_TRIM = np.array([TRIM_SPEED, 0.0, 0.0])  # ground velocity tracked until the velocity change, with or without wind
+VEL_TRIM = np.array([TRIM_SPEED, 0.0, 0.0])  # default trim ground velocity (episodes use vel_trim: the aero row's)
 POS_START = np.array([0.0, 0.0, START_ALTITUDE])
 WIND = np.zeros(3)  # what the offboard guidance is told: it does not know the simulated wind
 TURBULENCE_INTENSITIES = {"light": GC.TurbulenceIntensity.LIGHT, "moderate": GC.TurbulenceIntensity.MODERATE,
@@ -60,6 +69,22 @@ WIND_SIZE = 3
 ACC_ZERO = np.zeros(3)
 PROPER_ACC_LEVEL = np.array([0.0, 0.0, GRAVITY])
 ACTION_SIZE = 5  # pusher, aileron R, aileron L, elevator, rudder
+ENV_DIR = os.path.dirname(os.path.abspath(__file__))
+
+
+def load_aero_bank(cfg):
+    """The aero bank of randomization.aero, or None for configs without that section (old e layout)."""
+    aero = cfg["randomization"].get("aero")
+    if aero is None:
+        return None
+    return AeroBank(os.path.join(ENV_DIR, aero.get("bank", "aero_banks/strix.npz")))
+
+
+def env_param_size(cfg, bank):
+    """Size of e: the physical parameters, the bank's varying aero coefficients (randomization.aero configs),
+    then the steady wind if the teacher gets it."""
+    privileged_wind = cfg.get("wind", {}).get("privileged", False)
+    return len(PARAMETER_NAMES) + (len(bank.varying) if bank is not None else 0) + (WIND_SIZE if privileged_wind else 0)
 
 
 # GeneralCode's WgsConversions printf()s from its constructor and destructor, once per vehicle built or freed.
@@ -191,8 +216,12 @@ def rotate_to_world(q, v):
 class _Vehicle:
     """One simulated vehicle with its offboard guidance and expert."""
 
-    def __init__(self, cfg, nominal, mixer, att_ctrl, rng, history_len=0):
+    def __init__(self, cfg, nominal, mixer, att_ctrl, rng, history_len=0, bank=None):
         sim = cfg["simulation"]
+        # randomization.aero configs (bank given): raw e with the aero coefficients, and the guidance is built from
+        # the episode's sampled vehicle; older configs: fraction e, guidance from the nominal vehicle
+        self.bank = bank
+        self.aero_enabled = bank is not None and bool(cfg["randomization"]["aero"].get("enabled", True))
         self.history_len = history_len  # 0: no history (Phase 1)
         self.command_mode = cfg["observation_space"].get("command_mode", "rates")  # older configs: rates
         self.dt = float(sim["sim_dt"])
@@ -222,6 +251,8 @@ class _Vehicle:
         self.aero_offset = np.array([nominal.aeroRefPointToComOffset_x, nominal.aeroRefPointToComOffset_y,
                                      nominal.aeroRefPointToComOffset_z])
         self.nominal_model = self._aero_model(nominal, nominal.aeroCoeffs)
+        if bank is not None:
+            self.nominal_aero_e = bank.varying_values(nominal.simAeroCoeffs)  # e's aero part with aero disabled
         self.reset()
 
     def _aero_model(self, c, coeffs):
@@ -235,6 +266,17 @@ class _Vehicle:
                 limit = float(self.rand[name])
                 fractions[i] = self.rng.uniform(-limit, limit)
                 setattr(c, name, getattr(self.nominal, name) * (1.0 + fractions[i]))
+        # aero: one bank row for the whole vehicle, in the sim's coefficients and the controllers' alike (no model
+        # mismatch); the row's trim airspeed is this episode's trim speed
+        self.trim_speed, self.bank_row = TRIM_SPEED, None
+        if self.aero_enabled:
+            self.bank_row = int(self.rng.integers(len(self.bank)))
+            self.bank.apply_row(c.simAeroCoeffs, self.bank_row)
+            self.bank.apply_row(c.aeroCoeffs, self.bank_row)
+            self.trim_speed = self.bank.airspeed(self.bank_row)
+            self.aero_e = self.bank.aero[self.bank_row, self.bank.varying]
+        elif self.bank is not None:
+            self.aero_e = self.nominal_aero_e
         return c, fractions
 
     def _sample_wind(self):
@@ -275,10 +317,16 @@ class _Vehicle:
             onboard_logic_period=self.dt)
         return timer, tri
 
-    def _make_guidance(self):
-        c = self.nominal
+    def _make_guidance(self, c):
+        """Offboard guidance. randomization.aero configs: its aero model and prop model are the episode's sampled
+        vehicle c (aero coefficients, mass, prop constant), so the expert has the correct model; older configs:
+        the nominal vehicle. Gains are the vehicle constants either way."""
+        if self.bank is None:
+            c, model = self.nominal, self.nominal_model
+        else:
+            model = self._aero_model(c, c.aeroCoeffs)
         fw, tc, lg = c.fixedWingControlConsts, c.tecsControlConsts, c.lateralGuidanceConsts
-        ctrl = GC.TrirotorFixedWingController(self.nominal_model)
+        ctrl = GC.TrirotorFixedWingController(model)
         ctrl.set_parameters(fw.posControl_natFreq_x, fw.posControl_natFreq_y, fw.posControl_natFreq_z,
                             fw.posControl_damping_x, fw.posControl_damping_y, fw.posControl_damping_z,
                             fw.attControl_timeConst_x, fw.attControl_timeConst_y, fw.attControl_timeConst_z,
@@ -300,15 +348,15 @@ class _Vehicle:
         return ctrl
 
     def _sample_reference(self):
-        """The trim line from POS_START, then (velocity_change) one switch at a uniform time to
-        [TRIM_SPEED, vy, vz] with vy, vz uniform in +/- lateral_max, vertical_max."""
+        """The trim line from POS_START at the episode's trim speed V, then (velocity_change) one switch at a
+        uniform time to [V, vy, vz] with vy, vz uniform in +/- lateral_max, vertical_max [m/s]."""
         vc = self.vel_change_cfg
         if not vc["enabled"]:
-            return StraightReference(POS_START, VEL_TRIM)
+            return StraightReference(POS_START, self.vel_trim)
         t_switch = self.rng.uniform(*[float(t) for t in vc["switch_t"]])
         lateral, vertical = float(vc["lateral_max"]), float(vc["vertical_max"])
-        vel1 = np.array([TRIM_SPEED, self.rng.uniform(-lateral, lateral), self.rng.uniform(-vertical, vertical)])
-        return StraightReference(POS_START, VEL_TRIM, t_switch, vel1)
+        vel1 = np.array([self.trim_speed, self.rng.uniform(-lateral, lateral), self.rng.uniform(-vertical, vertical)])
+        return StraightReference(POS_START, self.vel_trim, t_switch, vel1)
 
     def _trim_position(self, t_rel):
         return self.reference.position(t_rel)
@@ -316,30 +364,40 @@ class _Vehicle:
     def _set_state(self, pos, att):
         tri = self.tri
         tri.set_position(pos)
-        tri.set_velocity(VEL_TRIM)
+        tri.set_velocity(self.vel_trim)
         tri.set_attitude(att)
         tri.set_angular_velocity(np.zeros(3))
         tri.set_kf_position(pos)
-        tri.set_kf_velocity(VEL_TRIM)
+        tri.set_kf_velocity(self.vel_trim)
         tri.set_kf_attitude(att)
         tri.set_kf_angular_velocity(np.zeros(3))
 
     def reset(self, ypr_offset=None):
-        """Start at the 15 m/s trim of the sampled vehicle, held while the actuators settle, then released
-        with a perturbed attitude (as src/simulateC.py). With velocity_change, the reference switches once to a
-        new random line during the episode."""
+        """Start at the trim of the sampled vehicle (15 m/s, or the sampled aero row's trim airspeed), held while
+        the actuators settle, then released with a perturbed attitude (as src/simulateC.py). With
+        velocity_change, the reference switches once to a new random line during the episode."""
         c, fractions = self._sample_constants()
+        self.vel_trim = np.array([self.trim_speed, 0.0, 0.0])  # ground velocity tracked until the switch
         self.wind = self._sample_wind()  # steady, world frame
         self.reference = self._sample_reference()
         self.wind_total = self.wind.copy()  # steady + gust, what the sim is given
-        if self.wind_cfg.get("privileged", False):
+        privileged_wind = self.wind_cfg.get("privileged", False)
+        if self.bank is not None:
+            # e raw, normalized only by the env's running mean/std (as the original xadapt): the sampled
+            # physical parameters, the aero row's varying coefficients, then the steady wind [m/s]
+            parts = [np.array([float(getattr(c, name)) for name in PARAMETER_NAMES]), self.aero_e]
+            if privileged_wind:
+                parts.append(self.wind)
+            self.parameters = np.concatenate(parts)
+        elif privileged_wind:
+            # older configs: fractional deviations from nominal, then wind / max_speed
             scale = float(self.wind_cfg.get("max_speed", 0.0)) or 1.0
             self.parameters = np.concatenate((fractions, self.wind / scale))
         else:
             self.parameters = fractions
         with _silence_c_stdout():
             self.timer, self.tri = self._make_vehicle(c)
-        air_vel_trim = VEL_TRIM - self.wind  # same ground velocity in any wind: trim for the air velocity
+        air_vel_trim = self.vel_trim - self.wind  # same ground velocity in any wind: trim for the air velocity
         self.turbulence = self._make_turbulence(float(c.wingParams.b), float(np.linalg.norm(air_vel_trim)))
         trim = GC.CoordinatedFlightConditionSolver(self._aero_model(c, c.simAeroCoeffs)).solve(air_vel_trim, PROPER_ACC_LEVEL)
         self.att_trim = trim.att
@@ -348,7 +406,7 @@ class _Vehicle:
         ypr = np.array(ypr_from_quat(self.att_trim)) + ypr_offset
         self.att_init = quat_from_ypr(*ypr)
 
-        self.guidance = self._make_guidance()  # new each episode: TECS integrators and the INDI filter start at zero
+        self.guidance = self._make_guidance(c)  # new each episode: TECS integrators and the INDI filter start at zero
         self.last_good_setpoint = (self.att_trim, float(trim.T))  # held if the solver goes degenerate
         self.rate_ctrl = GC.PX4FixedWingAngularVelocityController()
         self.offboard_queue = collections.deque()
@@ -366,7 +424,7 @@ class _Vehicle:
         self.ep_path_sq = np.zeros(2)
 
         self._set_state(self._trim_position(self.step_index * self.dt), self.att_trim)
-        self.prev_vel = VEL_TRIM.copy()
+        self.prev_vel = self.vel_trim.copy()
         self._read_state()
         self._compute_expert()
         self.history = collections.deque(maxlen=max(self.history_len, 1))
@@ -442,7 +500,11 @@ class _Vehicle:
             tel = self.tri.telemetry()
             thrust0 = self.guidance.propeller_thrust(tel["omega"], tel["velocity"], tel["attitude"], WIND)
             self.guidance.update_indi_correction(tel["accel"], tel["velocity"], tel["attitude"], WIND, thrust0)
-        att, thrust, status = self.guidance.run_attitude_setpoint(self.pos, self.vel, des_pos, des_vel, ACC_ZERO, WIND)
+        # SolveFlightCondition printf()s "Saturating max acceleration!" whenever it clips the commanded
+        # acceleration (60 m/s^2), thousands of times per run: dropped here, it is the only thing this call prints
+        with _silence_c_stdout():
+            att, thrust, status = self.guidance.run_attitude_setpoint(self.pos, self.vel, des_pos, des_vel,
+                                                                      ACC_ZERO, WIND)
         if status == GC.SolveStatus.DEGENERATE:
             return self.last_good_setpoint
         self.last_good_setpoint = (att, float(thrust))
@@ -469,7 +531,7 @@ class _Vehicle:
             self._set_state(self._trim_position(self.step_index * self.dt), self.att_trim)
         elif self.step_index == 0:
             self._set_state(self._trim_position(0.0), self.att_init)
-            self.prev_vel = VEL_TRIM.copy()
+            self.prev_vel = self.vel_trim.copy()
         self._read_state()
         self._run_offboard()
         self._compute_expert()
@@ -561,11 +623,18 @@ class TrirotorEnv(VecEnv):
         guidance = cfg["simulation"].get("guidance", "tecs")
         if guidance not in GUIDANCE_MODES:
             raise ValueError("simulation.guidance must be one of {}, got '{}'".format(GUIDANCE_MODES, guidance))
+        self.bank = load_aero_bank(cfg)  # None: config without randomization.aero (old e layout)
+        if (self.bank is not None and cfg["randomization"]["aero"].get("enabled", True)
+                and guidance not in ("solver", "solver_indi")):
+            raise ValueError("randomization.aero needs simulation.guidance solver or solver_indi (got '{}'): only "
+                             "the flight condition solver is given the sampled aero model".format(guidance))
         privileged_wind = cfg.get("wind", {}).get("privileged", False)
-        expected = len(PARAMETER_NAMES) + (WIND_SIZE if privileged_wind else 0)
+        expected = env_param_size(cfg, self.bank)
         if self.env_size != expected:
-            raise ValueError("env_obs_size must be {} ({} physical parameters{})".format(
-                expected, len(PARAMETER_NAMES), " + 3 wind" if privileged_wind else ""))
+            raise ValueError("env_obs_size must be {} ({} physical parameters{}{})".format(
+                expected, len(PARAMETER_NAMES),
+                " + {} aero coefficients".format(len(self.bank.varying)) if self.bank is not None else "",
+                " + 3 wind" if privileged_wind else ""))
         self.obs_size = self.state_size + self.act_size + self.env_size  # the part the RMS covers
         self.history_len = int(space["history_len"]) if with_history else 0
         self.history_size = self.history_len * (self.state_size + self.act_size)
@@ -577,7 +646,7 @@ class TrirotorEnv(VecEnv):
         self.mixer = GC.TrirotorMixer(self.nominal)
         self.att_ctrl = GC.PX4FixedWingAttitudeController()
         self.rng = np.random.default_rng(int(cfg["simulation"]["seed"]))
-        self.vehicles = [_Vehicle(cfg, self.nominal, self.mixer, self.att_ctrl, self.rng, self.history_len)
+        self.vehicles = [_Vehicle(cfg, self.nominal, self.mixer, self.att_ctrl, self.rng, self.history_len, self.bank)
                          for _ in range(num_envs)]
         self.running_rms = RunningMeanStd(shape=(self.obs_size,))
         self.obs_mean = np.zeros(self.obs_size)

@@ -189,17 +189,32 @@ W&B group: `phase2`.
 
 | Section | What it controls |
 |---|---|
-| `simulation` | `num_envs`, episode length `max_t`, `sim_dt`, latencies, offboard `guidance` (`tecs` default, `solver`, `solver_indi` = solver + INDI correction as the lab code sets it up) and its `indi_time_const` (0.5 s, the lab's value) |
-| `randomization` | per-episode ± ranges on mass, inertias, thrust/torque coefficients, motor time constant |
+| `simulation` | `num_envs`, episode length `max_t`, `sim_dt`, latencies, offboard `guidance` (`tecs`, `solver`, `solver_indi` = solver + INDI correction as the lab code sets it up; `solver_indi` in the default config) and its `indi_time_const` (0.5 s, the lab's value) |
+| `randomization` | per-episode ± ranges on mass, inertias, thrust/torque coefficients, motor time constant; `aero`: one aero-bank row per episode (see below) |
 | `wind`, `turbulence` | steady wind (and whether the teacher gets it as privileged info), Dryden gusts |
-| `velocity_change` | one switch per episode, at a uniform time in `switch_t`, from the 15 m/s trim line to a new line at `[15, vy, vz]` m/s, with `vy`, `vz` uniform within ± `lateral_max`, `vertical_max` (episodes start at 100 m) |
-| `observation_space` | `command_mode` (see below), `history_len` (Phase 2 history length), observation, action and latent sizes |
+| `velocity_change` | one switch per episode, at a uniform time in `switch_t`, from the trim line at V (15 m/s, or the aero row's trim speed) to a new line at `[V, vy, vz]` m/s, with `vy`, `vz` uniform within ± `lateral_max`, `vertical_max` m/s (episodes start at 100 m) |
+| `observation_space` | `command_mode` (see below), `history_len` (Phase 2 history length), observation, action and latent sizes; `env_obs_size` is the size of `e` (see below) |
 | `policy` | Phase 1 network sizes (`env_net_arch`, `pi_arch`, `vf_arch`) |
 | `ppo` | Phase 1 `total_timesteps`, `BC_decay_timesteps` |
 | `dagger` | Phase 2 encoder (`encoder.type`: `mlp` uses `hidden`, `cnn` uses `proj`, `channels`, `kernels`, `strides`), budget, optimiser, eval/save intervals |
 | `rewards` | reward coefficients: `*_vel_coeff` (rate tracking, rates mode), `*_att_coeff` (attitude tracking, attitude mode), thrust, oscillation, survival, crash |
 
 Each run saves the exact config it used in `saved/<run>/config.yaml`.
+
+**Aero randomization** (`randomization.aero`). `learning/env/aero_banks/strix.npz` is written by `AVLAnalysisTools/dr_batch.py env_bank_config.toml`. It holds 3147 AVL-derived Strix variants, with dihedral, wing camber and its position, washout and trim airspeed randomized. Each episode draws one row:
+- **Simulator and guidance get the same coefficients.** The row's coefficients go to the simulator *and* to the guidance model. The guidance model also gets the sampled mass, and the INDI prop model the sampled prop constant, so the expert has the correct model. Only the flight-condition solver uses an aero model, so aero randomization needs `guidance: solver` or `solver_indi`. TECS is not set up for it.
+- **Trim speed.** The row's trim airspeed (12–25 m/s) is the episode's trim speed V.
+- **What stays nominal:** wing geometry and the coefficients the bank doesn't hold (CY_0, Cl_0, Cn_0, CD_q, stall terms). The inertia/prop/motor randomization runs on top, as before.
+
+**Privileged parameters `e`** (the teacher's env encoder input). With `randomization.aero` in the config, every entry is raw and is z-scored only by the env's running mean/std, which is saved in `RMS/`. That's how the original xadapt fed its parameters:
+
+| Entries | What |
+|---|---|
+| 7 | mass, inertia xx/yy/zz, prop thrust constant, torque/thrust ratio, motor time constant (sampled values) |
+| 31 | the aero coefficients that vary across the bank, in `AeroBank.varying_names` order: the episode's row, or the nominal coefficients with `aero.enabled: false` |
+| 3 | steady wind [m/s], if `wind.privileged` |
+
+That makes `env_obs_size` 41. Configs without `randomization.aero`, such as runs made before it, keep the old 10-entry `e`: fractional deviations from nominal, then wind / `max_speed`. Their checkpoints still load in DAgger and simulateC.
 
 **Command mode** (`observation_space.command_mode`). This setting chooses what the policy is commanded with. The expert (PX4 attitude → rate controller → mixer) is the same in both modes.
 
@@ -213,7 +228,7 @@ Quaternions are `(w, x, y, z)`, as in GeneralCode, with w ≥ 0. Both modes log 
 ### Checking a trained policy
 
 `--policy` takes Phase 1 teachers (`.pth`) and Phase 2 students (`.pt`), one or several. The run folder's `RMS/` and `config.yaml` are loaded with each one.
-- **Teacher:** sees `e = 0` for the nominal vehicle in still air. With `--mass-scale` or `--wind`, its `e` holds the mass fraction and the scaled wind.
+- **Teacher:** sees `e` for the vehicle simulateC flies (`--mass-scale`, `--bank-row`, `--wind`), built in the layout its run trained with.
 - **Student:** builds its history online.
 - **Guidance:** `--policy-stacks` chooses the guidance the policies fly under, `px4-solver-indi` included.
 

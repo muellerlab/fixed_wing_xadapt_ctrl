@@ -52,5 +52,17 @@ class AeroBank:
             setattr(coeffs, base, values)
         return coeffs
 
+    def varying_values(self, coeffs):
+        """The bank's varying coefficients (varying_names order) read from an AerodynamicCoefficients, e.g. the
+        nominal ones; for a bank row this equals self.aero[i, self.varying]."""
+        values = []
+        for name in self.varying_names:
+            if "[" in name:
+                base, index = name[:-1].split("[")
+                values.append(float(list(getattr(coeffs, base))[int(index)]))
+            else:
+                values.append(float(getattr(coeffs, name)))
+        return np.array(values)
+
     def describe(self, i):
         return ", ".join("{} {:.4g}".format(n, v) for n, v in zip(self.param_names, self.params[i]))
