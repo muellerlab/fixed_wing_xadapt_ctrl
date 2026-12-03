@@ -8,7 +8,7 @@ from learning.ppo import PPO
 from learning.module import make_history_encoder
 from learning.dagger import next_run_dir
 from learning.policy import PartitionedPolicy
-from learning.env.init_trirotor_env import TrirotorEnv
+from learning.env.init_trirotor_env import COMMAND_MODES, STATE_SIZES, TrirotorEnv
 import wandb
 import numpy as np
 import torch
@@ -38,7 +38,34 @@ def parser():
     parser.add_argument("--total-timesteps", type=int, default=None,
                         help="Environment steps to train for (default: ppo.total_timesteps for phase 1, "
                              "dagger.total_timesteps for phase 2, both in hyperparam.yaml)")
+    parser.add_argument("--mode", choices=COMMAND_MODES, default=None,
+                        help="What the policy is commanded with (observation_space.command_mode; state_obs_size "
+                             "follows). Phase 1: default hyperparam.yaml's. Phase 2: always the teacher run's, "
+                             "given only as a check")
     return parser
+
+
+def set_command_mode(cfg, args, rsg_root):
+    """Phase 1: --mode, else hyperparam.yaml's. Phase 2: the teacher run's mode (from its config.yaml), since its
+    policy only works on that state layout (attitude and acceleration are the same size, so a mismatch would
+    otherwise load and fly on the wrong state)."""
+    space = cfg["observation_space"]
+    yaml_mode = space.get("command_mode", "rates")
+    if args.phase == 1:
+        mode = args.mode or yaml_mode
+    else:
+        teacher_cfg_path = rsg_root + "/saved/PPO_{0}/config.yaml".format(args.trial)
+        teacher_cfg = YAML(typ="safe").load(open(teacher_cfg_path))
+        mode = teacher_cfg["observation_space"].get("command_mode", "rates")  # older runs: rates
+        if args.mode is not None and args.mode != mode:
+            raise ValueError("--mode {} but the teacher PPO_{} was trained with command_mode {}".format(
+                args.mode, args.trial, mode))
+        if yaml_mode != mode:
+            print("Phase 2 follows the teacher PPO_{}: command_mode {} (hyperparam.yaml has {})".format(
+                args.trial, mode, yaml_mode))
+    space["command_mode"] = mode
+    space["state_obs_size"] = STATE_SIZES[mode]
+    print("command_mode:", mode)
 
 def setup_environments(cfg, args):
     # Phase 2 observations carry the state/action history for the student
@@ -69,6 +96,8 @@ def main():
     cfg = YAML().load(
         open(rsg_root + "/hyperparam.yaml", "r")
     )
+    # before the envs are built, so they, W&B and the run's saved config.yaml all carry the mode used
+    set_command_mode(cfg, args, rsg_root)
 
     # Setup environments
     train_env, eval_env = setup_environments(cfg, args)

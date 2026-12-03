@@ -136,12 +136,16 @@ Run all commands below from the repo root (`fixed_wing_xadapt_ctrl/`).
 ```bash
 python -m learning.train --phase 1                          # budget from ppo.total_timesteps
 python -m learning.train --phase 1 --seed 3 --total-timesteps 2000000
+python -m learning.train --phase 1 --seed 0 --mode rates          # rate loop
+python -m learning.train --phase 1 --seed 0 --mode attitude       # attitude loop
+python -m learning.train --phase 1 --seed 0 --mode acceleration   # acceleration loop
 ```
 
 | Flag | Default | Meaning |
 |---|---|---|
 | `--seed` | random (printed and logged) | seed for numpy, torch and the training env |
 | `--total-timesteps` | `ppo.total_timesteps` | env steps to train for |
+| `--mode` | `observation_space.command_mode` | `rates`, `attitude` or `acceleration` (see Command mode below). Sets `state_obs_size` to match; the run's `config.yaml` records the mode used |
 
 Output goes to `learning/saved/PPO_<n>/`, where `<n>` increments with each run:
 
@@ -170,6 +174,7 @@ python -m learning.train --phase 2 --trial 9 --iter 888     # e.g. best checkpoi
 | `--iter` | `100` | teacher checkpoint (`iter_<iter>.pth`, `888` = best) |
 | `--seed` | random | as in Phase 1 |
 | `--total-timesteps` | `dagger.total_timesteps` | env steps to train for |
+| `--mode` | the teacher's | optional check only: Phase 2 always uses the teacher run's `command_mode` (from `PPO_<trial>/config.yaml`), whatever `hyperparam.yaml` says, and stops if `--mode` differs from it |
 
 The run loads the teacher together with its `RMS/iter_<i>.npz`, and both stay frozen. Before training, it prints a "teacher baseline" eval, which should roughly match that teacher's Phase 1 eval. If it does not, the checkpoint, the RMS file or the observation layout is wrong. The history encoder comes from `dagger.encoder`. Set `type: mlp` for a plain MLP over the flattened history, or `type: cnn` for a per-step projection followed by Conv1d layers along time.
 
