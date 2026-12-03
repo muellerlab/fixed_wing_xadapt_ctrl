@@ -43,8 +43,8 @@ velocity_change: # one switch per episode from the trim line at V (15 m/s, or th
 
 observation_space:
   history_len: 100
-  command_mode: rates # rates | attitude: what the policy is commanded with (see init_trirotor_env.state_vector)
-  state_obs_size: 10 # 10 for rates, 15 for attitude
+  command_mode: rates # rates | attitude | acceleration: what the policy is commanded with (see init_trirotor_env.state_vector); acceleration needs guidance solver or solver_indi
+  state_obs_size: 10 # 10 for rates, 15 for attitude, 15 for acceleration
   act_size: 5 # pusher, aileron R, aileron L, elevator, rudder (vehicle 130, Strix)
   env_obs_size: 41 # e: 7 physical parameters + 31 aero coefficients (with randomization.aero) + 3 wind (wind.privileged), raw
   latent_size: 8
@@ -81,12 +81,19 @@ rewards:
   yaw_vel_coeff: -0.2 # for yaw rate tracking
   pitch_vel_coeff: -0.2 # for pitch rate tracking
   roll_vel_coeff: -0.2 # for roll rate tracking
+
   # attitude command mode only: body-frame attitude error [rad], replaces the rate terms above.
   # Guidance assumes no wind, so in wind the commanded yaw follows the ground track while the aircraft
   # correctly crabs: lower yaw_att_coeff if that penalises crabbing too much.
   roll_att_coeff: -1.0
   pitch_att_coeff: -1.0
   yaw_att_coeff: -1.0
+
+  # acceleration command mode only: world-frame proper acceleration error [m/s^2], squared and summed over
+  # x, y, z; replaces the rate terms above and the lin_accel thrust term below. Starting value: a 3 m/s^2 RMS
+  # error costs ~0.45 /s against survive_coeff 10.
+  acc_coeff: -0.05
+  
   lin_accel_coeff: -0.01 # for linear acceleration
   survive_coeff: 10 # reward coeff for survive
   oscillate_coeff : -0.06 # reward coeff for oscillation

@@ -183,7 +183,7 @@ class DAGGER:
         self.student.eval()
         env = self.eval_env
         prefix = "eval_teacher" if teacher_flies else "eval"
-        returns, lengths, crashes, rate_rmse, att_rmse, z_errors, action_gaps = [], [], [], [], [], [], []
+        returns, lengths, crashes, rate_rmse, att_rmse, acc_rmse, z_errors, action_gaps = [], [], [], [], [], [], [], []
         path_keys = ("path_y_iae", "path_z_iae", "path_y_rmse", "path_z_rmse")
         path = {key: [] for key in path_keys}
         obs = env.reset()
@@ -202,6 +202,8 @@ class DAGGER:
                 crashes.append(infos[0]["crashed"])
                 rate_rmse.append(infos[0]["rate_rmse"])
                 att_rmse.append(infos[0]["att_rmse"])
+                if "acc_rmse" in infos[0]:  # solver guidance only
+                    acc_rmse.append(infos[0]["acc_rmse"])
                 for key in path_keys:
                     path[key].append(infos[0][key])
         metrics = {
@@ -213,6 +215,8 @@ class DAGGER:
             prefix + "/z_mse": float(np.mean(z_errors)),
             prefix + "/action_gap": float(np.mean(action_gaps)),
         }
+        if acc_rmse:  # m/s^2, world-frame proper acceleration vs the solver's command
+            metrics[prefix + "/acc_rmse"] = float(np.mean(acc_rmse))
         # ground path holding: ∫|e| dt over the episode [m·s] and RMS [m], cross-track (y) and altitude (z)
         metrics.update({prefix + "/" + key: float(np.mean(values)) for key, values in path.items()})
         return metrics

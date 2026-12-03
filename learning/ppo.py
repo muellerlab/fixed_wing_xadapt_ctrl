@@ -489,7 +489,7 @@ class OnPolicyAlgorithm(BaseAlgorithm):
         env.update_running_rms = False
         env.set_obs_norm(*self.env.get_obs_norm())
 
-        returns, lengths, crashes, rate_rmse, att_rmse, bc_errors = [], [], [], [], [], []
+        returns, lengths, crashes, rate_rmse, att_rmse, acc_rmse, bc_errors = [], [], [], [], [], [], []
         path_keys = ("path_y_iae", "path_z_iae", "path_y_rmse", "path_z_rmse")
         path = {key: [] for key in path_keys}
         obs = env.reset()
@@ -503,6 +503,8 @@ class OnPolicyAlgorithm(BaseAlgorithm):
                 crashes.append(infos[0]["crashed"])
                 rate_rmse.append(infos[0]["rate_rmse"])
                 att_rmse.append(infos[0]["att_rmse"])
+                if "acc_rmse" in infos[0]:  # solver guidance only
+                    acc_rmse.append(infos[0]["acc_rmse"])
                 for key in path_keys:
                     path[key].append(infos[0][key])
 
@@ -514,6 +516,8 @@ class OnPolicyAlgorithm(BaseAlgorithm):
             "eval/att_rmse": float(np.mean(att_rmse)),  # rad, body-frame attitude error
             "eval/BC_loss": float(np.mean(bc_errors)),
         }
+        if acc_rmse:  # m/s^2, world-frame proper acceleration vs the solver's command
+            metrics["eval/acc_rmse"] = float(np.mean(acc_rmse))
         # ground path holding: ∫|e| dt over the episode [m·s] and RMS [m], cross-track (y) and altitude (z)
         metrics.update({"eval/" + key: float(np.mean(values)) for key, values in path.items()})
         for key, value in metrics.items():

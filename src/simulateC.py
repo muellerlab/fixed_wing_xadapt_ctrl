@@ -314,9 +314,11 @@ class TrainedPolicy:
 
         self.com_delay = int(round(float(sim["com_latency"]) / dt))
         self.att_ctrl = GeneralCode.PX4FixedWingAttitudeController()
-        self.mode = "attitude"
+        # until the first offboard delivery: the trim setpoint (an acceleration policy gets the trim acceleration)
+        self.mode = "acceleration" if self.command_mode == "acceleration" else "attitude"
         self.cmd_att, self.cmd_thrust = self._limit(attTrim), float(trim.T)
         self.cmd_ang_vel = np.zeros(3)
+        self.cmd_proper_acc = env.PROPER_ACC_LEVEL.copy()  # acceleration mode: trim, level and unaccelerated
         self.att_error = np.zeros(3)  # body-frame attitude error to the setpoint [rad], for the summary
         self.prev_vel = velTrim.copy()
         self.last_action = np.zeros(env.ACTION_SIZE)
@@ -329,10 +331,13 @@ class TrainedPolicy:
                                       np.clip(roll, -consts.stabilizeMaxRoll, consts.stabilizeMaxRoll))
 
     def deliver(self, payload):
-        """Offboard ("attitude", att, thrust) or ("rates", ang_vel, thrust), after the radio delay."""
+        """Offboard ("attitude", att, thrust), ("rates", ang_vel, thrust) or ("acceleration", proper_acc, thrust),
+        after the radio delay. proper_acc is the solver's cmd_proper_acc: world frame, z up, gravity included."""
         self.mode, value, thrust = payload
         self.cmd_thrust = float(thrust)
-        if self.mode == "attitude":
+        if self.mode == "acceleration":
+            self.cmd_proper_acc = np.array(value, dtype=float)
+        elif self.mode == "attitude":
             self.cmd_att = self._limit(value)
         else:
             self.cmd_ang_vel = np.array(value, dtype=float)
@@ -362,14 +367,16 @@ class TrainedPolicy:
         airspeed_b = env.rotate_to_body(att, vel - wind)  # true airspeed, as the env observes it
         airspeed = float(np.linalg.norm(airspeed_b))
         alpha = np.arctan2(-airspeed_b[2], airspeed_b[0])
-        proper_acc_x = env.rotate_to_body(att, (vel - self.prev_vel) / dt + env.PROPER_ACC_LEVEL)[0]
+        proper_acc = (vel - self.prev_vel) / dt + env.PROPER_ACC_LEVEL  # world frame, as the env
+        proper_acc_x = env.rotate_to_body(att, proper_acc)[0]
         self.prev_vel = vel
         if self.mode == "attitude":
             self.cmd_ang_vel = self.att_ctrl.desired_angular_velocity(self.cmd_att, att, airspeed, 0.0)
             self.att_error = env.attitude_error(att, self.cmd_att)
 
         state = np.concatenate((env.state_vector(self.command_mode, ang_vel, proper_acc_x, self.cmd_ang_vel,
-                                                 self.cmd_att, att, self.cmd_thrust, airspeed, alpha),
+                                                 self.cmd_att, att, self.cmd_thrust, airspeed, alpha,
+                                                 proper_acc, self.cmd_proper_acc),
                                 self.last_action))
         self.last_action = self._act(state)
 
@@ -445,6 +452,10 @@ def forward_controller(onboard, guidance, policy=None):
                 desAtt, thrust = lastGood
             else:
                 lastGood[:] = [desAtt, thrust]
+            if policy is not None and policy.command_mode == "acceleration":
+                # the policy replaces the solver too: it gets the position controller's proper acceleration after
+                # the solver's limits (world frame), the same with or without the INDI correction
+                return np.zeros(3), ("acceleration", ctrl.cmd_proper_acc(), thrust)
             return np.zeros(3), attitude_message(thrust, desAtt)
         angVel, thrust = ctrl.run(pos, vel, att, desPos, desVel, desAcc, groundWind, period)
         return angVel, rates_message(thrust, angVel)
@@ -455,6 +466,8 @@ def forward_controller(onboard, guidance, policy=None):
         command.policy = policy
     if indi:
         command.indi_correction = ctrl.indi_correction
+    if guidance != "tecs":  # the solver stacks' commanded proper acceleration, for the tracking summary
+        command.cmd_proper_acc = ctrl.cmd_proper_acc
     return command
 
 
@@ -475,6 +488,9 @@ for policy_path in args.policy:
         if loaded.command_mode == "attitude" and onboard != "px4":
             parser.error("{} takes attitude commands, so it only flies on the px4-* stacks (not {})".format(
                 policy_path, stack))
+        if loaded.command_mode == "acceleration" and (onboard != "px4" or guidance == "tecs"):
+            parser.error("{} takes acceleration commands, so it only flies on px4-solver / px4-solver-indi "
+                         "(not {})".format(policy_path, stack))
         # a fresh policy per variant: its history and command queue start empty
         variants["{} / {}".format(label, stack_label)] = (
             lambda o=onboard, g=guidance, p=policy_path: forward_controller(o, g, TrainedPolicy(p)))
@@ -503,12 +519,18 @@ def run_variant(make_command):
     h = {k: np.zeros([numSteps, n]) for k, n in [
         ("time", 1), ("pos", 3), ("posErr", 3), ("vel", 3), ("att", 3), ("angVel", 3),
         ("pusher", 1), ("aileron", 2), ("tail", 2), ("cmdAngVel", 3), ("attErr", 3),
-        ("pathErr", 2), ("speedErr", 1), ("indi", 3)]}
+        ("pathErr", 2), ("speedErr", 1), ("indi", 3), ("accErr", 3)]}
     policy = getattr(command, "policy", None)
     indi_correction = getattr(command, "indi_correction", None)
+    cmd_proper_acc = getattr(command, "cmd_proper_acc", None)  # solver stacks only
 
     set_state(tri, trim_position(-warmup_us * 1e-6), velTrim, attTrim, np.zeros(3))
     radioQueue = collections.deque()  # (delivery time [us], radio message)
+    # the solver's commanded proper acceleration, delayed as the radio message it goes out with, vs the measured
+    # one (world frame, gravity included, as the training env)
+    accQueue = collections.deque()
+    cmdAcc = np.array([0.0, 0.0, 9.81])
+    prevVel = velTrim.copy()
     offboardElapsed_us = 0
     cmdAngVel = np.zeros(3)
     released = False
@@ -538,10 +560,17 @@ def run_variant(make_command):
             tri.set_kf_attitude(tri.attitude())
             cmdAngVel, msg = command(tri, t_rel)
             radioQueue.append((t_us + radioDelay_us, msg))
+            if cmd_proper_acc is not None:
+                accQueue.append((t_us + radioDelay_us, np.array(cmd_proper_acc(), dtype=float)))
 
         # deliver commands whose radio delay has elapsed
         while radioQueue and radioQueue[0][0] <= t_us:
             deliver(radioQueue.popleft()[1])
+        while accQueue and accQueue[0][0] <= t_us:
+            cmdAcc = accQueue.popleft()[1]
+        vel = tri.velocity()
+        properAcc = (vel - prevVel) / dt + np.array([0.0, 0.0, 9.81])
+        prevVel = vel
 
         # a trained policy in place of the onboard rate controller + mixer runs every step
         if hasattr(command, "onboard"):
@@ -568,6 +597,8 @@ def run_variant(make_command):
         h["speedErr"][index] = np.linalg.norm(tri.velocity()) - np.linalg.norm(reference.segment(t_rel)[2])
         if indi_correction is not None:
             h["indi"][index] = indi_correction()
+        if cmd_proper_acc is not None:
+            h["accErr"][index] = properAcc - cmdAcc
         index += 1
     return h
 
@@ -584,6 +615,10 @@ for name, make_command in variants.items():
     if np.any(h["indi"]):
         print("{:40s} INDI correction RMS (along airspeed, lateral, lift) {} m/s^2, final {}".format(
             "", np.round(np.sqrt(np.mean(h["indi"] ** 2, axis=0)), 3), np.round(h["indi"][-1], 3)))
+    if np.any(h["accErr"]):
+        # solver stacks: measured vs commanded proper acceleration (what an acceleration-mode policy tracks)
+        print("{:40s} proper acceleration error RMS (x, y, z world) {} m/s^2".format(
+            "", np.round(np.sqrt(np.mean(h["accErr"] ** 2, axis=0)), 3)))
     if np.any(h["attErr"]):
         # a policy on a px4 stack (stock variants leave attErr at zero): tracking of the offboard attitude
         # setpoint after release

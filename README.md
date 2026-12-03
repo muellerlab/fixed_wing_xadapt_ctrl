@@ -197,7 +197,7 @@ W&B group: `phase2`.
 | `policy` | Phase 1 network sizes (`env_net_arch`, `pi_arch`, `vf_arch`) |
 | `ppo` | Phase 1 `total_timesteps`, `BC_decay_timesteps` |
 | `dagger` | Phase 2 encoder (`encoder.type`: `mlp` uses `hidden`, `cnn` uses `proj`, `channels`, `kernels`, `strides`), budget, optimiser, eval/save intervals |
-| `rewards` | reward coefficients: `*_vel_coeff` (rate tracking, rates mode), `*_att_coeff` (attitude tracking, attitude mode), thrust, oscillation, survival, crash |
+| `rewards` | reward coefficients: `*_vel_coeff` (rate tracking, rates mode), `*_att_coeff` (attitude tracking, attitude mode), `acc_coeff` (proper-acceleration tracking, acceleration mode), thrust, oscillation, survival, crash |
 
 Each run saves the exact config it used in `saved/<run>/config.yaml`.
 
@@ -216,14 +216,22 @@ Each run saves the exact config it used in `saved/<run>/config.yaml`.
 
 That makes `env_obs_size` 41. Configs without `randomization.aero`, such as runs made before it, keep the old 10-entry `e`: fractional deviations from nominal, then wind / `max_speed`. Their checkpoints still load in DAgger and simulateC.
 
-**Command mode** (`observation_space.command_mode`). This setting chooses what the policy is commanded with. The expert (PX4 attitude → rate controller → mixer) is the same in both modes.
+**Command mode** (`observation_space.command_mode`). This setting chooses what the policy is commanded with. The expert (guidance → PX4 attitude → rate controller → mixer) is the same in every mode.
 
 | Mode | Policy replaces | State x_t | `state_obs_size` | Tracking reward |
 |---|---|---|---|---|
 | `rates` (default) | rate controller + mixer | gyro, proper_acc_x, commanded body rates, cmd_thrust, airspeed, alpha | 10 | `*_vel_coeff` × rate error² |
 | `attitude` | attitude + rate controller + mixer | gyro, proper_acc_x, commanded attitude quaternion, measured attitude quaternion, cmd_thrust, airspeed, alpha | 15 | `*_att_coeff` × body-frame attitude error² |
+| `acceleration` | flight-condition solver (and its INDI correction) + attitude + rate controller + mixer | gyro, measured proper acceleration, commanded proper acceleration, measured attitude quaternion, airspeed, alpha | 15 | `acc_coeff` × proper-acceleration error² |
 
-Quaternions are `(w, x, y, z)`, as in GeneralCode, with w ≥ 0. Both modes log `rate_rmse` and `att_rmse` (rad) in their evals. Guidance assumes no wind, so in wind the commanded yaw follows the ground track while the aircraft crabs. If `yaw_att_coeff` penalises that too much, lower it.
+**Acceleration mode** follows GeneralCode's convention:
+- **The command is the position controller's proper acceleration.** This is `cmd_proper_acc()`: world frame, z up, gravity included, after `SolveFlightCondition`'s 60 m/s² saturation and bank/minimum-lift limits. It reaches the policy with the same 30 ms latency as the expert's attitude setpoint.
+- **INDI doesn't change the command.** INDI only corrects what the solver does with it, so the command is the same under `solver` and `solver_indi`. The model error INDI closes is the policy's to absorb.
+- **Measured value:** the world-frame proper acceleration `dv/dt + g`.
+- **Reward:** the lin_accel thrust term is dropped, since the along-track acceleration covers it.
+- **Guidance:** the mode needs `guidance: solver` or `solver_indi`.
+
+Quaternions are `(w, x, y, z)`, as in GeneralCode, with w ≥ 0. Every mode logs `rate_rmse` and `att_rmse` (rad) in its evals, plus `acc_rmse` (m/s²) under the solver guidance. Guidance assumes no wind, so in wind the commanded yaw follows the ground track while the aircraft crabs. If `yaw_att_coeff` penalises that too much, lower it.
 
 ### Checking a trained policy
 
@@ -240,7 +248,7 @@ python src/simulateC.py --variants none --policy learning/saved/PPO_<n>/Policy/i
 python src/simulateC.py --policy learning/saved/PPO_<n>/Policy/iter_<i>.pth --policy-stacks all --variants none
 ```
 
-Policies trained with `command_mode: attitude` need the attitude setpoint, so they only fly on the `px4-*` stacks; simulateC rejects the `rates-*` stacks for them. On a px4 stack, simulateC also prints each policy's attitude-error RMS.
+Policies trained with `command_mode: attitude` need the attitude setpoint, so they only fly on the `px4-*` stacks; simulateC rejects the `rates-*` stacks for them. On a px4 stack, simulateC also prints each policy's attitude-error RMS. Policies trained with `command_mode: acceleration` fly only on `px4-solver` and `px4-solver-indi`. On those stacks the offboard sends them `cmd_proper_acc()` in place of the attitude setpoint. Every solver variant also prints its proper-acceleration error RMS (world x, y, z).
 
 ## Docker Setup
 

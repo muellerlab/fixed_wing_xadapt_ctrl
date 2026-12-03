@@ -19,7 +19,12 @@ observation_space.command_mode chooses what the policy is commanded with (see st
                    tracking: it replaces the rate controller and mixer
   attitude         the policy sees the offboard attitude setpoint and the measured attitude and is rewarded for
                    attitude tracking: it replaces the attitude controller, rate controller and mixer
-The expert is the same PX4 chain in both modes.
+  acceleration     the policy sees the position controller's commanded proper acceleration and the measured one
+                   (world frame, z up, gravity included: GeneralCode's cmd_proper_acc, after the solver's
+                   saturation and bank limits) and is rewarded for acceleration tracking: it replaces the flight
+                   condition solver (and its INDI correction), attitude controller, rate controller and mixer.
+                   Needs guidance solver or solver_indi.
+The expert is the same chain in every mode (guidance -> PX4 attitude -> rate -> mixer).
 
 Privileged parameters e (the teacher's env encoder input):
   randomization.aero configs  raw values, z-scored only by the running observation mean/std: the sampled
@@ -165,7 +170,7 @@ def attitude_error(att, cmd_att):
     return 2.0 * math.atan2(s, q[0]) / s * v
 
 
-COMMAND_MODES = ("rates", "attitude")
+COMMAND_MODES = ("rates", "attitude", "acceleration")
 # simulation.guidance: where the offboard attitude setpoint + thrust comes from
 #   tecs         TECS energy loops + lateral guidance (run_tecs_attitude_setpoint)
 #   solver       position control + flight condition solver (run_attitude_setpoint), plain NDI
@@ -173,14 +178,20 @@ COMMAND_MODES = ("rates", "attitude")
 #                TrirotorLoiterFlightControl node does (filter at the offboard rate, prop model from the vehicle
 #                constants, telemetry accelerometer / KF state / thrust from ESC RPM each offboard tick)
 GUIDANCE_MODES = ("tecs", "solver", "solver_indi")
-STATE_SIZES = {"rates": 10, "attitude": 15}
+STATE_SIZES = {"rates": 10, "attitude": 15, "acceleration": 15}
 
 
-def state_vector(mode, ang_vel, proper_acc_x, cmd_ang_vel, cmd_att, att, cmd_thrust, airspeed, alpha):
+def state_vector(mode, ang_vel, proper_acc_x, cmd_ang_vel, cmd_att, att, cmd_thrust, airspeed, alpha,
+                 proper_acc=None, cmd_proper_acc=None):
     """The policy's state x_t (shared with src/simulateC.py, so both build it the same way).
-      rates     gyro(3), proper_acc_x, commanded body rates(3), cmd_thrust, airspeed, alpha             (10)
-      attitude  gyro(3), proper_acc_x, commanded attitude(4), measured attitude(4), cmd_thrust, airspeed,
-                alpha (15); quaternions (w, x, y, z) with w >= 0"""
+      rates         gyro(3), proper_acc_x, commanded body rates(3), cmd_thrust, airspeed, alpha             (10)
+      attitude      gyro(3), proper_acc_x, commanded attitude(4), measured attitude(4), cmd_thrust, airspeed,
+                    alpha (15)
+      acceleration  gyro(3), measured proper acceleration(3), commanded proper acceleration(3), measured
+                    attitude(4), airspeed, alpha (15); accelerations world frame, z up, gravity included [m/s^2]
+    Quaternions (w, x, y, z) with w >= 0."""
+    if mode == "acceleration":
+        return np.concatenate((ang_vel, proper_acc, cmd_proper_acc, canonical_quat(att), [airspeed, alpha]))
     if mode == "attitude":
         return np.concatenate((ang_vel, [proper_acc_x], canonical_quat(cmd_att), canonical_quat(att),
                                [cmd_thrust, airspeed, alpha]))
@@ -413,6 +424,7 @@ class _Vehicle:
         self.action_queue = collections.deque()
         self.cmd_att = self._limit_attitude(self.att_trim)
         self.cmd_thrust = float(trim.T)
+        self.cmd_proper_acc = PROPER_ACC_LEVEL.copy()  # trim: level, unaccelerated
         self.last_action = np.zeros(ACTION_SIZE)
         self.step_index = -self.warmup_steps
         self.offboard_count = 0
@@ -420,6 +432,7 @@ class _Vehicle:
         self.ep_length = 0
         self.ep_rate_sq_error = 0.0
         self.ep_att_sq_error = 0.0
+        self.ep_acc_sq_error = 0.0
         self.ep_path_abs = np.zeros(2)  # ∫|e| dt of (cross-track, vertical) from the active reference line
         self.ep_path_sq = np.zeros(2)
 
@@ -449,7 +462,8 @@ class _Vehicle:
         self.alpha = math.atan2(-self.airspeed_b[2], self.airspeed_b[0])
         acc = (self.vel - self.prev_vel) / self.dt
         self.prev_vel = self.vel
-        self.proper_acc_x = float(rotate_to_body(self.att, acc + PROPER_ACC_LEVEL)[0])
+        self.proper_acc = acc + PROPER_ACC_LEVEL  # world frame, z up, as GeneralCode's cmd_proper_acc
+        self.proper_acc_x = float(rotate_to_body(self.att, self.proper_acc)[0])
 
     def _compute_expert(self):
         """Commanded body rates and the PX4 expert's action for the current state."""
@@ -485,11 +499,17 @@ class _Vehicle:
             if self.guidance_mode == "tecs":
                 att, thrust = self.guidance.run_tecs_attitude_setpoint(
                     self.pos, self.vel, self.att, des_pos, des_vel, ACC_ZERO, WIND, self.offboard_steps * self.dt)
+                proper_acc = PROPER_ACC_LEVEL  # TECS does not go through SolveFlightCondition: no acceleration
             else:
                 att, thrust = self._run_solver(des_pos, des_vel)
-            self.offboard_queue.append((self.step_index + self.offboard_delay, att, float(thrust)))
+                # the position controller's proper acceleration after the solver's saturation and bank limits,
+                # world frame (GeneralCode's _cmdProperAcc): set before the solve, so valid even when degenerate,
+                # and the same with or without the INDI correction
+                proper_acc = np.array(self.guidance.cmd_proper_acc(), dtype=float)
+            # the policy's acceleration command shares the expert setpoint's latency
+            self.offboard_queue.append((self.step_index + self.offboard_delay, att, float(thrust), proper_acc))
         while self.offboard_queue and self.offboard_queue[0][0] <= self.step_index:
-            _, att, self.cmd_thrust = self.offboard_queue.popleft()
+            _, att, self.cmd_thrust, self.cmd_proper_acc = self.offboard_queue.popleft()
             self.cmd_att = self._limit_attitude(att)
 
     def _run_solver(self, des_pos, des_vel):
@@ -549,15 +569,22 @@ class _Vehicle:
         self._advance(action)
         error = self.ang_vel - self.cmd_ang_vel
         att_error = attitude_error(self.att, self.cmd_att)  # body frame, rad
-        if self.command_mode == "attitude":
-            tracking_cost = (self.rew["roll_att_coeff"] * att_error[0] ** 2
-                             + self.rew["pitch_att_coeff"] * att_error[1] ** 2
-                             + self.rew["yaw_att_coeff"] * att_error[2] ** 2)
+        acc_error = self.proper_acc - self.cmd_proper_acc  # world frame, m/s^2
+        thrust_cost = 0.0
+        if self.command_mode == "acceleration":
+            # thrust is the solver's internal output the policy replaces: the along-track acceleration covers it
+            tracking_cost = self.rew["acc_coeff"] * float(np.sum(acc_error ** 2))
         else:
-            tracking_cost = (self.rew["roll_vel_coeff"] * error[0] ** 2 + self.rew["pitch_vel_coeff"] * error[1] ** 2
-                             + self.rew["yaw_vel_coeff"] * error[2] ** 2)
-        thrust_error = (float(self.tri.motor_force()[0]) - self.cmd_thrust) / self.nominal.mass
-        thrust_cost = self.rew["lin_accel_coeff"] * thrust_error ** 2
+            if self.command_mode == "attitude":
+                tracking_cost = (self.rew["roll_att_coeff"] * att_error[0] ** 2
+                                 + self.rew["pitch_att_coeff"] * att_error[1] ** 2
+                                 + self.rew["yaw_att_coeff"] * att_error[2] ** 2)
+            else:
+                tracking_cost = (self.rew["roll_vel_coeff"] * error[0] ** 2
+                                 + self.rew["pitch_vel_coeff"] * error[1] ** 2
+                                 + self.rew["yaw_vel_coeff"] * error[2] ** 2)
+            thrust_error = (float(self.tri.motor_force()[0]) - self.cmd_thrust) / self.nominal.mass
+            thrust_cost = self.rew["lin_accel_coeff"] * thrust_error ** 2
         oscillation_cost = self.rew["oscillate_coeff"] * float(np.sum((action - self.last_action) ** 2))
         reward = (tracking_cost + thrust_cost + oscillation_cost + self.rew["survive_coeff"]) * self.dt
         self.last_action = np.array(action, dtype=float)
@@ -570,6 +597,7 @@ class _Vehicle:
         self.ep_length += 1
         self.ep_rate_sq_error += float(np.sum(error ** 2))
         self.ep_att_sq_error += float(np.sum(att_error ** 2))
+        self.ep_acc_sq_error += float(np.sum(acc_error ** 2))
         path_error = np.array(self.reference.path_error(self.pos, self.step_index * self.dt))  # cross-track, vertical
         self.ep_path_abs += np.abs(path_error) * self.dt
         self.ep_path_sq += path_error ** 2
@@ -579,6 +607,8 @@ class _Vehicle:
             info["crashed"] = crashed
             info["rate_rmse"] = math.sqrt(self.ep_rate_sq_error / max(self.ep_length, 1))
             info["att_rmse"] = math.sqrt(self.ep_att_sq_error / max(self.ep_length, 1))  # rad
+            if self.guidance_mode != "tecs":  # TECS has no acceleration command
+                info["acc_rmse"] = math.sqrt(self.ep_acc_sq_error / max(self.ep_length, 1))  # m/s^2, world
             path_rmse = np.sqrt(self.ep_path_sq / max(self.ep_length, 1))
             info["path_y_iae"], info["path_z_iae"] = float(self.ep_path_abs[0]), float(self.ep_path_abs[1])
             info["path_y_rmse"], info["path_z_rmse"] = float(path_rmse[0]), float(path_rmse[1])
@@ -587,7 +617,7 @@ class _Vehicle:
 
     def _state(self):
         return state_vector(self.command_mode, self.ang_vel, self.proper_acc_x, self.cmd_ang_vel, self.cmd_att,
-                            self.att, self.cmd_thrust, self.airspeed, self.alpha)
+                            self.att, self.cmd_thrust, self.airspeed, self.alpha, self.proper_acc, self.cmd_proper_acc)
 
     def _push_history(self):
         """Store [x_t, a_{t-1}] before the vehicle advances, so the history seen at the next observation
@@ -623,6 +653,9 @@ class TrirotorEnv(VecEnv):
         guidance = cfg["simulation"].get("guidance", "tecs")
         if guidance not in GUIDANCE_MODES:
             raise ValueError("simulation.guidance must be one of {}, got '{}'".format(GUIDANCE_MODES, guidance))
+        if self.command_mode == "acceleration" and guidance not in ("solver", "solver_indi"):
+            raise ValueError("command_mode acceleration needs simulation.guidance solver or solver_indi (got '{}'): "
+                             "the command is the solver's proper acceleration, TECS has none".format(guidance))
         self.bank = load_aero_bank(cfg)  # None: config without randomization.aero (old e layout)
         if (self.bank is not None and cfg["randomization"]["aero"].get("enabled", True)
                 and guidance not in ("solver", "solver_indi")):
