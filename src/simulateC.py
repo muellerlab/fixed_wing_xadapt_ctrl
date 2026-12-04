@@ -3,14 +3,14 @@ ailerons, elevator, rudder) in forward flight. Every controller variant is flown
 level-flight trim, and the results are overlaid.
 
   stock variants (onboard GeneralCode controllers)
-      rates / solver   TrirotorFixedWingController.run              -> trirotorForwardWingCmd
-                       (onboard fixed-wing rate controller + forward mixer: pusher, surfaces)
-      px4 / solver     .run_attitude_setpoint                       -> trirotorAttitudeCmd
+      rates / solver   FixedWingController.run                      -> fixedWingRatesCmd
+                       (onboard fixed-wing rate controller + mixer: pusher, surfaces)
+      px4 / solver     .run_attitude_setpoint                       -> fixedWingAttitudeCmd
                        (onboard PX4 attitude + rate controllers -> surfaces, pusher)
-      rates / TECS     .run_tecs                                    -> trirotorForwardWingCmd
-      px4 / TECS       .run_tecs_attitude_setpoint                  -> trirotorAttitudeCmd
+      rates / TECS     .run_tecs                                    -> fixedWingRatesCmd
+      px4 / TECS       .run_tecs_attitude_setpoint                  -> fixedWingAttitudeCmd
       px4 / solver+INDI  as px4 / solver, with the solver's INDI residual correction set up and fed as the lab's
-                       TrirotorLoiterFlightControl node does: SetIndiFilter(1/100 Hz, --indi-tau, default 0.5 s),
+                       FixedWingLoiterFlightControl node does: SetIndiFilter(1/100 Hz, --indi-tau, default 0.5 s),
                        SetPropellerModel from the vehicle constants, and each offboard tick
                        UpdateIndiCorrection(telemetry accel, KF vel/att, wind 0, thrust from ESC RPM)
                        before RunAttitudeSetpoint
@@ -174,11 +174,12 @@ print("Conditions:", conditionLabel)
 
 
 def make_vehicle():
-    """GeneralCode's Strix sim, set up as the training env builds it (simConsts: nominal unless off-nominal flags)."""
+    """GeneralCode's FixedWing sim of the Strix, set up as the training env builds it (simConsts: nominal unless
+    off-nominal flags)."""
     timer = GeneralCode.ManualTimer()
-    strix = GeneralCode.Strix(
+    strix = GeneralCode.FixedWing(
         timer, simConsts.mass, np.array([consts.inertia_xx, consts.inertia_yy, consts.inertia_zz]),
-        motor_position=np.array([-consts.dy2, 0.0, consts.dz]),  # dy2 behind the CG, dz above it
+        motor_position=np.array([-consts.dy, 0.0, consts.dz]),  # dy behind the CG, dz above it
         motor_min_speed=0.0, motor_max_speed=consts.motorMaxSpeed,
         prop_thrust_from_speed_sqr=consts.propellerThrustFromSpeedSqr,
         prop_torque_from_speed_sqr=consts.propellerTorqueFromThrust * consts.propellerThrustFromSpeedSqr,
@@ -393,12 +394,10 @@ def forward_controller(onboard, guidance, policy=None):
     fw = consts.fixedWingControlConsts
     tc = consts.tecsControlConsts
     lg = consts.lateralGuidanceConsts
-    ctrl = GeneralCode.TrirotorFixedWingController(ctrlAeroModel)
+    ctrl = GeneralCode.FixedWingController(ctrlAeroModel)
     ctrl.set_parameters(fw.posControl_natFreq_x, fw.posControl_natFreq_y, fw.posControl_natFreq_z,
                         fw.posControl_damping_x, fw.posControl_damping_y, fw.posControl_damping_z,
-                        fw.attControl_timeConst_x, fw.attControl_timeConst_y, fw.attControl_timeConst_z,
-                        fw.attControl_integralGain, fw.attControl_integralLimit_x,
-                        fw.attControl_integralLimit_y, fw.attControl_integralLimit_z)
+                        fw.attControl_timeConst_x, fw.attControl_timeConst_y, fw.attControl_timeConst_z)
     ctrl.set_lateral_guidance_parameters(lg.maxBankAngle, lg.minHeadingSpeed)
     ctrl.set_tecs_parameters(tc.throttle_Kp, tc.throttle_Ki, tc.pitch_Kp, tc.pitch_Ki,
                              tc.energyDistributionWeight, tc.heightRateTimeConst,
@@ -410,7 +409,7 @@ def forward_controller(onboard, guidance, policy=None):
     lastGood = [attTrim, trim.T]  # attitude setpoint held if the solver goes degenerate
     indi = guidance == "solver-indi"
     if indi:
-        # as the lab's TrirotorLoiterFlightControl node (ExampleVehicleStateMachine): filter at the offboard
+        # as the lab's FixedWingLoiterFlightControl node (ExampleVehicleStateMachine): filter at the offboard
         # rate, prop model from the vehicle constants
         ctrl.set_indi_filter(period, args.indi_tau)
         ctrl.set_propeller_model(consts.propellerThrustFromSpeedSqr, consts.propellerDiameter,
@@ -425,7 +424,7 @@ def forward_controller(onboard, guidance, policy=None):
     def rates_message(thrust, angVel):
         if policy is not None:
             return ("rates", angVel, thrust)
-        return GeneralCode.make_forward_wing_command(cmdFlags, thrust, angVel)
+        return GeneralCode.make_fixed_wing_rates_command(cmdFlags, thrust, angVel)
 
     def command(tri, t_rel):
         pos, vel, att = tri.position(), tri.velocity(), tri.attitude()
@@ -444,7 +443,7 @@ def forward_controller(onboard, guidance, policy=None):
                 tel = tri.telemetry()
                 T0 = ctrl.propeller_thrust(tel["omega"], tel["velocity"], tel["attitude"], groundWind)
                 ctrl.update_indi_correction(tel["accel"], tel["velocity"], tel["attitude"], groundWind, T0)
-            # like the lab's TrirotorLoiterFlightControl node: hold the last good setpoint if the solver
+            # like the lab's FixedWingLoiterFlightControl node: hold the last good setpoint if the solver
             # is degenerate, fly the best effort if it can't bracket a solution
             desAtt, thrust, status = ctrl.run_attitude_setpoint(pos, vel, desPos, desVel, desAcc,
                                                                 groundWind)
@@ -457,7 +456,7 @@ def forward_controller(onboard, guidance, policy=None):
                 # the solver's limits (world frame), the same with or without the INDI correction
                 return np.zeros(3), ("acceleration", ctrl.cmd_proper_acc(), thrust)
             return np.zeros(3), attitude_message(thrust, desAtt)
-        angVel, thrust = ctrl.run(pos, vel, att, desPos, desVel, desAcc, groundWind, period)
+        angVel, thrust = ctrl.run(pos, vel, att, desPos, desVel, desAcc, groundWind)
         return angVel, rates_message(thrust, angVel)
 
     if policy is not None:

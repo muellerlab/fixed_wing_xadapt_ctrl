@@ -1,14 +1,14 @@
 """learning environment for the fixed-wing controller using trirotor_sim's GeneralCode bindings
 
 Vehicle 130, the Strix Stratosurfer: one fixed pusher prop, two ailerons, conventional tail (elevator, rudder),
-flown by GeneralCode's trirotor logic with singlePusherMotor (GC.Strix, Strix_T). The policy replaces the
+flown by GeneralCode's fixed-wing logic (GC.FixedWing, FixedWing_T with FixedWingLogic). The policy replaces the
 onboard rate controller and mixer.
 
 example:
   offboard guidance (100 Hz; simulation.guidance:   -> desired attitude and thrust
     tecs, solver, or solver_indi = solver + INDI)
   PX4 attitude controller                           -> commanded body rates
-  policy                                            -> trirotor manual cmd (pusher thrust, surface angles)
+  policy                                            -> fixed-wing manual cmd (pusher thrust, surface angles)
 
   where
 PX4 rate controller + mixer -> expert action in the same 5 outputs, used for behaviour cloning
@@ -175,7 +175,7 @@ COMMAND_MODES = ("rates", "attitude", "acceleration")
 #   tecs         TECS energy loops + lateral guidance (run_tecs_attitude_setpoint)
 #   solver       position control + flight condition solver (run_attitude_setpoint), plain NDI
 #   solver_indi  as solver, with the solver's INDI residual correction set up and fed as the lab's
-#                TrirotorLoiterFlightControl node does (filter at the offboard rate, prop model from the vehicle
+#                FixedWingLoiterFlightControl node does (filter at the offboard rate, prop model from the vehicle
 #                constants, telemetry accelerometer / KF state / thrust from ESC RPM each offboard tick)
 GUIDANCE_MODES = ("tecs", "solver", "solver_indi")
 STATE_SIZES = {"rates": 10, "attitude": 15, "acceleration": 15}
@@ -199,14 +199,14 @@ def state_vector(mode, ang_vel, proper_acc_x, cmd_ang_vel, cmd_att, att, cmd_thr
 
 
 def actuator_message(nominal, action):
-    """Policy action [pusher, aileron R, aileron L, elevator, rudder] in [-1, 1] -> trirotor manual command, as
+    """Policy action [pusher, aileron R, aileron L, elevator, rudder] in [-1, 1] -> fixed-wing manual command, as
     GeneralCode drives the Strix: pusher thrust in [0, maxThrustPerPropeller] N, which the onboard mixer turns into
     prop speed with the vehicle's prop model (so the prop and motorMaxSpeed limit it, as in the sim), and surface
     angles from the PX4-style normalized deflections through the vehicle's servo calibration."""
     thrust = 0.5 * (float(action[0]) + 1.0) * float(nominal.maxThrustPerPropeller)
     aileron, tail = nominal.surface_angles_from_normalized([float(action[1]), float(action[2])],
                                                            [float(action[3]), float(action[4])])
-    return GC.make_trimotor_manual_command(COMMAND_FLAGS, [thrust, 0.0], aileron, tail)
+    return GC.make_fixed_wing_manual_command(COMMAND_FLAGS, thrust, aileron, tail)
 
 
 def rotate_to_body(q, v):
@@ -314,12 +314,12 @@ class _Vehicle:
         return turbulence
 
     def _make_vehicle(self, c):
-        """Strix sim from the sampled constants. Strix_T rebuilds its servo calibrations and dynamics from the
+        """Strix sim from the sampled constants. FixedWing_T rebuilds its servo calibrations and dynamics from the
         vehicle type, so only what is passed here (mass, inertia, prop, aero model) is randomized."""
         timer = GC.ManualTimer()
-        tri = GC.Strix(
+        tri = GC.FixedWing(
             timer, c.mass, np.array([c.inertia_xx, c.inertia_yy, c.inertia_zz]),
-            motor_position=np.array([-c.dy2, 0.0, c.dz]),  # QuadcopterConstants: dy2 behind the CG, dz above it
+            motor_position=np.array([-c.dy, 0.0, c.dz]),  # QuadcopterConstants: dy behind the CG, dz above it
             motor_min_speed=0.0, motor_max_speed=c.motorMaxSpeed,
             prop_thrust_from_speed_sqr=c.propellerThrustFromSpeedSqr,
             prop_torque_from_speed_sqr=c.propellerTorqueFromThrust * c.propellerThrustFromSpeedSqr,
@@ -337,12 +337,10 @@ class _Vehicle:
         else:
             model = self._aero_model(c, c.aeroCoeffs)
         fw, tc, lg = c.fixedWingControlConsts, c.tecsControlConsts, c.lateralGuidanceConsts
-        ctrl = GC.TrirotorFixedWingController(model)
+        ctrl = GC.FixedWingController(model)
         ctrl.set_parameters(fw.posControl_natFreq_x, fw.posControl_natFreq_y, fw.posControl_natFreq_z,
                             fw.posControl_damping_x, fw.posControl_damping_y, fw.posControl_damping_z,
-                            fw.attControl_timeConst_x, fw.attControl_timeConst_y, fw.attControl_timeConst_z,
-                            fw.attControl_integralGain, fw.attControl_integralLimit_x,
-                            fw.attControl_integralLimit_y, fw.attControl_integralLimit_z)
+                            fw.attControl_timeConst_x, fw.attControl_timeConst_y, fw.attControl_timeConst_z)
         ctrl.set_lateral_guidance_parameters(lg.maxBankAngle, lg.minHeadingSpeed)
         ctrl.set_tecs_parameters(tc.throttle_Kp, tc.throttle_Ki, tc.pitch_Kp, tc.pitch_Ki,
                                  tc.energyDistributionWeight, tc.heightRateTimeConst,
@@ -351,7 +349,7 @@ class _Vehicle:
                                  tc.throttleTrim, tc.pitchTrim, tc.throttleIntegratorLimit,
                                  tc.pitchIntegratorLimit, tc.loadFactorCompensationGain)
         if self.guidance_mode == "solver_indi":
-            # as the lab's TrirotorLoiterFlightControl node: filter at the offboard rate, prop model from the
+            # as the lab's FixedWingLoiterFlightControl node: filter at the offboard rate, prop model from the
             # vehicle constants (without set_indi_filter the correction stays zero: plain solver)
             ctrl.set_indi_filter(self.offboard_steps * self.dt, self.indi_time_const)
             ctrl.set_propeller_model(c.propellerThrustFromSpeedSqr, c.propellerDiameter,
@@ -514,7 +512,7 @@ class _Vehicle:
 
     def _run_solver(self, des_pos, des_vel):
         """Flight condition solver setpoint (solver / solver_indi), the lab node's sequence: for solver_indi first
-        the INDI update from telemetry (thrust from ESC RPM, onboard low-passed accelerometer, KF velocity and
+        the INDI update from telemetry (thrust from the pusher's ESC RPM, onboard low-passed accelerometer, KF velocity and
         attitude); a degenerate solve holds the last good setpoint, a best effort (no bracket) is flown."""
         if self.guidance_mode == "solver_indi":
             tel = self.tri.telemetry()
@@ -532,7 +530,7 @@ class _Vehicle:
 
     def _update_wind(self):
         """Steady wind plus this step's gust, given to the sim as one world-frame wind vector. Gusts are in
-        the Dryden convention; Trirotor_T::Run maps them to the body frame as (x, -y, -z) and subtracts
+        the Dryden convention; FixedWing_T::Run maps them to the body frame as (x, -y, -z) and subtracts
         them from the body airspeed, so adding the rotated gust to the wind gives the same airspeed."""
         if self.turbulence is not None:
             self.turbulence.simulate(self.dt)
@@ -676,7 +674,7 @@ class TrirotorEnv(VecEnv):
                          spaces.Box(-np.inf, np.inf, shape=(self.obs_size + self.history_size,), dtype=np.float32),
                          spaces.Box(-1.0, 1.0, shape=(self.act_size,), dtype=np.float32))
         self.nominal = GC.QuadcopterConstants(VEHICLE_ID)
-        self.mixer = GC.TrirotorMixer(self.nominal)
+        self.mixer = GC.FixedWingMixer(self.nominal)
         self.att_ctrl = GC.PX4FixedWingAttitudeController()
         self.rng = np.random.default_rng(int(cfg["simulation"]["seed"]))
         self.vehicles = [_Vehicle(cfg, self.nominal, self.mixer, self.att_ctrl, self.rng, self.history_len, self.bank)

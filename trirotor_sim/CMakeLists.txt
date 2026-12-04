@@ -1,5 +1,5 @@
-# Builds the `GeneralCode` Python module: pybind11 bindings for GeneralCode's own trirotor
-# simulator and controller classes (third_party/GeneralCode submodule; only Common/ and
+# Builds the `GeneralCode` Python module: pybind11 bindings for GeneralCode's own fixed-wing
+# simulator and controller classes (third_party/GeneralCode submodule, fixed-wing branch; only Common/ and
 # Components/ are compiled). The simulation loop itself is written in Python.
 cmake_minimum_required(VERSION 3.15)
 project(trirotor_sim CXX)

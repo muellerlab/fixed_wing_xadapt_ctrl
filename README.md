@@ -53,16 +53,37 @@ cd ../..
 
 Then build the compiled sim and run `src/simulateC.py` (below).
 
-## Compiled trirotor sim (GeneralCode)
+## Compiled fixed-wing sim (GeneralCode)
 
-`src/simulateC.py` is a sanity check of the trirotor controllers and simulation from GeneralCode. This is used to validate that inhereted controllers and simulation interact with the environment as intended.
+`src/simulateC.py` is a sanity check of the fixed-wing controllers and simulation from GeneralCode. This is used to validate that inhereted controllers and simulation interact with the environment as intended.
 
-GeneralCode is the submodule `third_party/GeneralCode`.
+GeneralCode is the submodule `third_party/GeneralCode`, on the lab's `fixed-wing` branch. The pinned commit is `162f92d`, which is what `git submodule update` checks out. The bindings (`trirotor_sim/bindings.cpp`) wrap its `FixedWing` simulator (`FixedWing_T` with `FixedWingLogic`), `FixedWingController` (position control, flight condition solver, INDI, TECS), `FixedWingMixer` and the PX4 fixed-wing attitude/rate controllers.
 
 ```bash
 git submodule update --init --depth 1 third_party/GeneralCode
 git -C third_party/GeneralCode sparse-checkout set Common Components
 ```
+
+Existing checkouts that were on `darpa-trirotor` need the new branch fetched first:
+
+```bash
+git -C third_party/GeneralCode fetch --depth 1 origin fixed-wing
+git submodule update third_party/GeneralCode
+make sim_clean && make sim
+```
+
+**Vehicle constants (Strix, vehicle 130) changed with the move from `darpa-trirotor`.** The sim and the controllers use the `fixed-wing` values. Runs trained on the old build flew the old ones, so retrain rather than compare:
+
+| | `darpa-trirotor` | `fixed-wing` |
+|---|---|---|
+| inertia xx / yy / zz [kg m²] | 0.018 / 0.035 / 0.052 | 0.049 / 0.048 / 0.089 |
+| position loop natural frequency x / y / z | 2 / 2 / 2 | 1 / 1 / 1 |
+| position loop damping z | 1.0 | 0.7 |
+| offboard attitude time constants x / y (`rates-*` only) | 0.4 / 0.4 | 0.2 / 0.3 |
+
+The per-episode randomization scales these nominal values, so it is centered on them. The aero model, flight condition solver, INDI, TECS, PX4 attitude/rate controllers and the mixer math are unchanged. Two other changes:
+- **Offboard attitude loop (`rates-*` variants).** It uses the fixed-wing law scheduled on airspeed. The old hover law and its integral are gone.
+- **Attitude command quaternion encoding.** The range is ±2 and values saturate instead of wrapping, so a q0 ≈ 1 can no longer arrive as −1.
 
 Build the module (inside the `xadap` env), then run:
 
@@ -83,10 +104,10 @@ The variants are the offboard guidance (TECS, flight condition solver, or solver
 | `px4-tecs` | TECS | PX4 attitude + rate controllers |
 | `px4-solver-indi` | as `px4-solver`, plus the solver's INDI residual correction | PX4 attitude + rate controllers |
 
-**INDI setup.** `px4-solver-indi` is set up and fed exactly as the lab's `TrirotorLoiterFlightControl` node and `TrirotorLoiterSimulator` do it:
+**INDI setup.** `px4-solver-indi` is set up and fed exactly as the lab's `FixedWingLoiterFlightControl` node and `FixedWingLoiterSimulator` do it:
 - `SetIndiFilter(1/100 Hz, 0.5 s)`; `--indi-tau` changes the time constant.
 - `SetPropellerModel` from the vehicle constants.
-- Each 100 Hz tick: thrust from the ESC RPM, then `UpdateIndiCorrection` with the telemetry accelerometer and the KF velocity and attitude, then `RunAttitudeSetpoint`.
+- Each 100 Hz tick: thrust from the pusher's ESC RPM, then `UpdateIndiCorrection` with the telemetry accelerometer and the KF velocity and attitude, then `RunAttitudeSetpoint`.
 
 The controllers are given zero wind, as in the lab code.
 
@@ -112,7 +133,7 @@ Each variant prints:
 
 ## ⭐ Learning the Adaptive Controller ⭐
 
-Training runs on the compiled trirotor sim (`learning/env/init_trirotor_env.py`). Both phases run through `learning/train.py`, and all settings are in `learning/hyperparam.yaml`.
+Training runs on the compiled fixed-wing sim (`learning/env/init_trirotor_env.py`). Both phases run through `learning/train.py`, and all settings are in `learning/hyperparam.yaml`.
 
 ### Prerequisites
 
